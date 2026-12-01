@@ -1,0 +1,16 @@
+<!doctype html><meta charset=utf-8><title>JIT test</title>
+<body style="font:48px sans-serif;padding:40px">
+<div id=o>running...</div>
+<script>
+function run(){
+  let t=performance.now(), s=0;
+  for (let i=0;i<30000000;i++) s=(s+i*i)|0;
+  return Math.round(performance.now()-t);
+}
+setTimeout(()=>{
+  const a=run(), b=run();
+  document.getElementById('o').innerHTML =
+    'JS loop (30M): <b>'+a+' ms</b>, then <b>'+b+' ms</b><br>'+navigator.userAgent;
+  document.title='JIT '+a+'/'+b;
+}, 500);
+</script>

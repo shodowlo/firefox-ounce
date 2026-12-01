@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf-8><title>WebAudio decode</title>
+<body style="font:32px sans-serif;margin:30px"><div id=o>start</div>
+<script>
+const o=document.getElementById('o');
+const ctx=new AudioContext();
+(async()=>{
+ for(const f of ['tone.wav','tone.ogg','tone.mp3','tone.m4a']){
+  o.textContent+=' | '+f+'...';
+  try{const b=await (await fetch(f)).arrayBuffer(); const a=await ctx.decodeAudioData(b); o.textContent+=' ok '+a.duration.toFixed(1)+'s';}
+  catch(e){o.textContent+=' ERR '+e;}
+ }
+ o.textContent+=' | DONE';
+})();
+</script>

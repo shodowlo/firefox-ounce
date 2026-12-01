@@ -1,0 +1,16 @@
+<!doctype html><meta charset=utf-8><title>Audio test</title>
+<body style="font:40px sans-serif;margin:30px">
+<button id=b style="font:44px sans-serif;width:600px;height:180px">Jouer un son</button>
+<div id=o style="margin-top:30px">pas encore</div>
+<p style="font-size:60px">漢字 かな カナ 한국어 😀🎮🚀</p>
+<script>
+const o = document.getElementById('o');
+document.getElementById('b').onclick = async () => {
+  const ctx = new AudioContext();
+  const osc = ctx.createOscillator(); const g = ctx.createGain();
+  osc.frequency.value = 440; g.gain.value = 0.2;
+  osc.connect(g).connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 3);
+  o.textContent = 'AudioContext: ' + ctx.state + ', ' + ctx.sampleRate + ' Hz';
+  setTimeout(() => { o.textContent += ' / après 1 s: ' + ctx.state + ', t=' + ctx.currentTime.toFixed(2); }, 1000);
+};
+</script>

@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Touch test</title>
+<body style="font:32px sans-serif;margin:20px">
+<button id=b style="font:40px sans-serif;width:500px;height:160px">Appuie ici</button>
+<a href="jit.html" style="font:40px sans-serif;margin-left:40px">lien vers jit.html</a>
+<div id=log style="margin-top:20px;white-space:pre"></div>
+<div style="height:2000px;background:linear-gradient(#fff,#88f)">zone pour défiler</div>
+<script>
+const L=document.getElementById('log'); let n=0;
+function log(s){ n++; L.textContent = n+': '+s+'\n'+L.textContent.split('\n').slice(0,8).join('\n'); }
+for (const t of ['touchstart','touchend','pointerdown','click'])
+  document.addEventListener(t, e => log(t+(e.pointerType?' ('+e.pointerType+')':'')+' @'+Math.round(e.clientX||((e.touches&&e.touches[0])||e.changedTouches[0]).clientX)), true);
+document.getElementById('b').onclick=()=>{document.getElementById('b').textContent='Touché !';};
+log('prêt, largeur CSS '+innerWidth+' x '+innerHeight+', dpr '+devicePixelRatio);
+</script>

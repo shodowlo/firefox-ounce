@@ -1,0 +1,44 @@
+# build output
+nro/build/
+nro/*.elf
+nro/*.nro
+nro/*.nacp
+nro/*.map
+nro/lkl-guest.elf
+
+# LKL sources/headers copiados pra dentro do nro no build (regeneraveis)
+nro/include/
+nro/source/iomem.c
+nro/source/iomem.h
+nro/source/jmp_buf.c
+nro/source/jmp_buf.h
+nro/source/utils.c
+
+# artefatos de teste local
+*.o
+*.log
+
+# rascunho/notas internas do post — nao versionar
+GBATEMP_POST.md
+
+# busybox binarios (build via scripts/build-busybox-pie.sh)
+nro/busybox
+nro/busybox-sd
+
+# gx: what build-nx.sh and build-hbl.sh lay out for the SD card (regenerated)
+gx/dist-nx/
+gx/dist-nx2/
+gx/dist-hbl/
+# what scripts/release.py publishes (regenerated)
+gx/dist-release/
+/chromium-nx.nro
+/chromium-nx2.nro
+firefox/www/*.mp4
+firefox/www/*.webm
+
+# images and profiles (cookies, logins), builds, local backups
+*.ext4
+/*.nro
+backup-*/
+gx/dist-nx2ro/
+*.before-*

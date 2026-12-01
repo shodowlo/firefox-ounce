@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Video leave</title>
+<body style="margin:0;background:#000;color:#fff;font:28px sans-serif">
+<video id=v src="h264.mp4" autoplay muted loop playsinline style="width:960px"></video><div id=s>video</div>
+<script>
+const v=document.getElementById('v'), s=document.getElementById('s');
+setInterval(()=>{ s.textContent='t='+v.currentTime.toFixed(1); },500);
+setTimeout(()=>{ s.textContent='leaving'; location.href='plain.html?left=1'; }, 15000);
+</script>

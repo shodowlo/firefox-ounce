@@ -1,0 +1,79 @@
+<!doctype html><meta charset=utf-8><title>wasm test</title>
+<body style="font:28px sans-serif;margin:20px;background:#fff"><div id=o>start</div>
+<script>
+const B64=(new URLSearchParams(location.search).get("mod")==="arith")?"AGFzbQEAAAABBgFgAX8BfwMDAgAABQUBARCAIAcUAwNtZW0CAANydW4AAARncm93AAEKMwIqAQJ/A0AgAkHtnJmOBGwgAUG54ABqaiECIAFBAWohASABIABJDQALIAILBgAgAEAACw==":"AGFzbQEAAAABBgFgAX8BfwMDAgAABQUBARCAIAcUAwNtZW0CAANydW4AAARncm93AAEKPQI0AQN/A0AgAUEEbEH8/z9xIQMgAiADKAIAaiECIAMgAjYCACABQQFqIQEgASAASQ0ACyACCwYAIABAAAs=";
+const bytes=Uint8Array.from(atob(B64),c=>c.charCodeAt(0));
+const mode=new URLSearchParams(location.search).get('mode')||'main';
+const o=document.getElementById('o');
+const workerSrc=`
+const bytes=new Uint8Array(${JSON.stringify(Array.from(bytes))});
+WebAssembly.instantiate(bytes).then(({instance})=>{
+  let k=0; function step(){ const t=performance.now(); instance.exports.run(5000000); k++; postMessage('worker rounds '+k+' '+(performance.now()-t).toFixed(0)+' ms'); if(k<=60) console.log('WASMW rounds '+k); setTimeout(step,0);} step();
+}).catch(e=>postMessage('ERR '+e));`;
+async function go(){
+ o.textContent='mode '+mode+' compiling';
+ if(mode==='wtrap'){
+   const tb=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,8,1,4,98,111,111,109,0,0,10,5,1,3,0,0,11]);
+   const body=`WebAssembly.instantiate(new Uint8Array([${Array.from(tb)}])).then(({instance})=>{let n=0,m='';for(let i=0;i<1000;i++){try{instance.exports.boom();}catch(e){n++;m=String(e);}}post('caught '+n+' '+m);});`;
+   new Function('post',body)(m=>console.log('WSTEP main '+m));
+   const w=new Worker(URL.createObjectURL(new Blob(['const post=m=>postMessage(m);'+body],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=e.data; console.log('WSTEP worker '+e.data);}; return;
+ }
+ if(mode==='wtime'){
+   const secs=parseFloat(new URLSearchParams(location.search).get('secs')||'1');
+   const src=`const bytes=new Uint8Array(${JSON.stringify(Array.from(bytes))});
+   WebAssembly.instantiate(bytes).then(({instance})=>{
+     const t0=Date.now(); let k=0; while(Date.now()-t0 < ${secs}*1000){ instance.exports.run(5000000); k++; }
+     postMessage('wtime done '+k+' calls in '+(Date.now()-t0)+' ms');
+   });
+   setInterval(()=>postMessage('idle'),1000);`;
+   const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=e.data; if(e.data!=='idle') console.log('WSTEP '+e.data);}; return;
+ }
+ if(mode==='wloop'||mode==='wsmall'){
+   const src=`const bytes=new Uint8Array(${JSON.stringify(Array.from(bytes))});
+   WebAssembly.instantiate(bytes).then(({instance})=>{
+     if('${mode}'==='wloop'){ for(let k=1;k<=200;k++){ instance.exports.run(5000000); if(k%20==0) postMessage('wloop '+k);} postMessage('wloop done'); return; }
+     let k=0; (function step(){ instance.exports.run(1000); k++; if(k%500==0) postMessage('wsmall '+k); setTimeout(step,0);})();
+   });
+   setInterval(()=>postMessage('idle'),1000);`;
+   const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=mode+': '+e.data; if(e.data!=='idle') console.log('WSTEP '+e.data);}; return;
+ }
+ if(mode==='wcompile'||mode==='winst'||mode==='wonce'){
+   const src=`const bytes=new Uint8Array(${JSON.stringify(Array.from(bytes))});
+   (async()=>{ try{
+     const m=await WebAssembly.compile(bytes); postMessage('compiled');
+     if('${mode}'==='wcompile') return;
+     const i=await WebAssembly.instantiate(m); postMessage('instantiated');
+     if('${mode}'==='winst') return;
+     i.exports.run(5000000); postMessage('ran once');
+   }catch(e){postMessage('ERR '+e);} })();
+   setInterval(()=>postMessage('idle '+Date.now()),1000);`;
+   const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=mode+': '+e.data; if(!e.data.startsWith('idle')) console.log('WSTEP '+mode+' '+e.data);}; return;
+ }
+ if(mode==='jslong'){
+   const src=`const m=new Int32Array(262144); function run(n){let s=0;for(let i=0;i<n;i++){const a=(i*4)&0x3ffff; s=(s+m[a>>2])|0; m[a>>2]=s;} return s;}
+   for(let k=1;k<=30;k++){ run(200000000); postMessage('jslong '+k); }`;
+   const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=e.data; console.log('WSTEP '+e.data);}; return;
+ }
+ if(mode==='jsworker'){
+   const src=`const m=new Int32Array(262144); function run(n){let s=0;for(let i=0;i<n;i++){const a=(i*4)&0x3ffff; s=(s+m[a>>2])|0; m[a>>2]=s;} return s;}
+   let k=0; function step(){const t=performance.now(); run(5000000); k++; postMessage('jsworker rounds '+k+' '+(performance.now()-t).toFixed(0)+' ms'); setTimeout(step,0);} step();`;
+   const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent=e.data;}; return;
+ }
+ if(mode==='worker'){
+   const w=new Worker(URL.createObjectURL(new Blob([workerSrc],{type:'text/javascript'})));
+   w.onmessage=e=>{o.textContent='mode worker: '+e.data;}; return;
+ }
+ const {instance}=await WebAssembly.instantiate(bytes);
+ if(mode==='mainloop'){ for(let k=1;k<=200;k++){ instance.exports.run(5000000); if(k%20==0) console.log('WSTEP mainloop '+k);} o.textContent='mainloop done'; console.log('WSTEP mainloop done'); return; }
+ if(mode==='mainlong'){ let k=0; (function step(){ instance.exports.run(500000000); k++; o.textContent='mainlong '+k; console.log('WSTEP mainlong '+k); setTimeout(step,0);})(); return; }
+ if(mode==='grow'){ let pages=16; while(pages<4096){ const r=instance.exports.grow(256); if(r<0) break; pages+=256; o.textContent='grown to '+(pages/16)+' MB'; await new Promise(r=>setTimeout(r,200)); } }
+ let k=0; (function step(){ const t=performance.now(); instance.exports.run(5000000); k++; o.textContent='mode '+mode+' rounds '+k+' '+(performance.now()-t).toFixed(0)+' ms'; setTimeout(step,mode==='mainfast'?0:10);})();
+}
+go().catch(e=>{o.textContent='ERR '+e;});
+</script>

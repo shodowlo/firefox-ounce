@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><title>Video test</title>
+<!-- h264.mp4 / vp9.webm (not kept): ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine -t 20, libx264 + aac / libvpx-vp9 + libopus -->
+<body style="font:30px sans-serif;margin:10px">
+<video id=v autoplay muted loop playsinline style="width:640px;height:360px;background:#000"></video>
+<pre id=o style="font:28px monospace">...</pre>
+<script>
+const f = location.search.slice(1) || 'h264.mp4';
+const v = document.getElementById('v'), o = document.getElementById('o');
+v.src = f;
+const t0 = performance.now();
+function show(tag) {
+  const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
+  o.textContent = f + ' ' + tag + '\nerror: ' + (v.error ? v.error.code + ' ' + v.error.message : 'none') +
+    '\nready ' + v.readyState + ' t=' + v.currentTime.toFixed(2) + ' (' + ((performance.now() - t0) / 1000).toFixed(1) + ' s)' +
+    '\nframes ' + q.totalVideoFrames + ' dropped ' + q.droppedVideoFrames +
+    '\ncanPlay h264 ' + v.canPlayType('video/mp4; codecs="avc1.640028"') + ' vp9 ' + v.canPlayType('video/webm; codecs="vp9"');
+}
+setInterval(() => show('live'), 500);
+</script>

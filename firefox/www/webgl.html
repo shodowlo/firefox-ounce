@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>WebGL</title>
+<body style="margin:0;background:#222;color:#fff;font:24px sans-serif">
+<canvas id=c width=800 height=600></canvas><div id=s>starting</div>
+<script>
+const s=document.getElementById('s'), c=document.getElementById('c');
+const gl=c.getContext('webgl2')||c.getContext('webgl');
+if(!gl){s.textContent='no webgl';} else {
+ s.textContent=(gl instanceof WebGL2RenderingContext?'webgl2 ':'webgl1 ')+gl.getParameter(gl.VERSION);
+ const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}');gl.compileShader(vs);
+ const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'precision mediump float;uniform float t;void main(){gl_FragColor=vec4(.5+.5*sin(t),.3,.8,1.);}');gl.compileShader(fs);
+ const pr=gl.createProgram();gl.attachShader(pr,vs);gl.attachShader(pr,fs);gl.linkProgram(pr);gl.useProgram(pr);
+ const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-.8,-.8,.8,-.8,0,.8]),gl.STATIC_DRAW);
+ const l=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);
+ const tu=gl.getUniformLocation(pr,'t');let n=0;
+ (function f(t){gl.clearColor(0,0,.2,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.uniform1f(tu,t/500);gl.drawArrays(gl.TRIANGLES,0,3);n++;if(n%60==0)s.textContent=s.textContent.split(' frames')[0]+' frames '+n;requestAnimationFrame(f);})(0);
+}
+</script>

@@ -1,0 +1,11 @@
+<!doctype html><title>Tabs</title>
+<body style="font:28px sans-serif;margin:20px"><div id=o>tabs</div>
+<script>
+const sites=["https://fr.wikipedia.org/wiki/Nintendo_Switch_2","https://github.com/mozilla/gecko-dev",
+"https://www.lemonde.fr/","https://news.ycombinator.com/","https://developer.mozilla.org/en-US/",
+"https://www.bbc.com/news","https://www.youtube.com/watch?v=aqz-KE-bpKQ"];
+let i=0; const o=document.getElementById('o');
+function next(){ if(i>=sites.length){o.textContent+=' | DONE'; return;}
+ const u=sites[i++]; o.textContent='tab '+i+'/'+sites.length+' '+u; window.open(u,'t'+i); setTimeout(next,15000);}
+setTimeout(next,3000);
+</script>

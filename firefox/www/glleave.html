@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>GL leave</title>
+<body style="margin:0;background:#222;color:#fff;font:28px sans-serif"><canvas id=c width=640 height=360></canvas><div id=s>gl</div>
+<script>
+const gl=document.getElementById('c').getContext('webgl2');
+const s=document.getElementById('s'); let n=0;
+(function f(){gl.clearColor(Math.random(),.3,.6,1);gl.clear(gl.COLOR_BUFFER_BIT);n++;s.textContent='frames '+n;requestAnimationFrame(f);})();
+setTimeout(()=>{ s.textContent='leaving'; location.href='plain.html?left=1'; }, 10000);
+</script>
