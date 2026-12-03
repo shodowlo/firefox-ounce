@@ -408,7 +408,7 @@ static struct {
 	int hires;           /* 1080p on a TV; not: gx's -l */
 	int multiprocess;    /* -P: the browser as several processes */
 	int profile_mb;      /* -S: the profile's size; 0: as it is */
-} settings = { 0, 1, 1, { 0 }, 1, 1, 0, 0 };
+} settings = { 0, 1, 1, { 0 }, 1, 0, 0, 0 };   /* 4K on a TV: off at first */
 
 static void load_settings(void)
 {
@@ -542,6 +542,38 @@ static int start_browser(void)
 	return 0;
 }
 
+/* The games tried as hosts, with which worked: the project's discussion. */
+#define GAMES_URL "github.com/shodowlo/firefox-ounce/discussions/1"
+
+#ifdef __SWITCH2__
+/* The game hbmenu was started from, whose process the browser runs in:
+ * Mario Kart World lends the most (9024 MB in all, a system resource of 64
+ * MB; Fall Guys 6869 MB); a game without a system resource of its own lends
+ * nothing svcMapPhysicalMemory can use (Donkey Kong Bananza, Red Dead
+ * Redemption). Known by what it lends, its id aside: the launcher was told
+ * another one than gx is. */
+#define MKW_PROGRAM 0x0400c3f00006e000ULL
+#define MKW_MEMORY (8ULL << 30)
+enum { GAME_NONE, GAME_OTHER, GAME_MKW };
+
+static int host_game(void)
+{
+	static int game = -1;
+
+	if (game < 0) {
+		u64 sys = 0, program = 0, total = 0;
+
+		svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+		if (R_SUCCEEDED(svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) && !sys)
+			game = GAME_NONE;
+		else
+			game = program == MKW_PROGRAM || total >= MKW_MEMORY ? GAME_MKW : GAME_OTHER;
+	}
+	return game;
+}
+#endif
+
 /* The browser's command line is gx's own; the settings change what goes in
  * front of it and its last word, the page to open (none: Firefox's own start
  * page). */
@@ -562,7 +594,7 @@ static int launch(const char *url)
 
 		if (R_SUCCEEDED(svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) && !sys) {
 			snprintf(launch_error, sizeof(launch_error),
-				 "This game cannot lend Firefox its memory: start hbmenu from another game");
+				 "This game cannot lend Firefox Ounce its memory: start hbmenu from another game");
 			return -1;
 		}
 	}
@@ -603,14 +635,9 @@ static int launch(const char *url)
 			strcat(opts, " ");
 			break;
 		}
-	if (!settings.async_disk || !settings.priorities) {
-		strcat(opts, "-x");
-		if (!settings.async_disk)
-			strcat(opts, "d");
-		if (!settings.priorities)
-			strcat(opts, "p");
-		strcat(opts, " ");
-	}
+	/* Threads' priorities as they ask, the disk read in the background:
+	 * always (they were settings for Chromium; -xp and -xd still turn them
+	 * off, in launch.txt, to look into something). */
 	snprintf(out, sizeof(out), "%s%s%s%s\n", opts, p, url[0] ? " " : "", url);
 	f = fopen(gx_app_path("launch.txt"), "w");
 	if (!f || fputs(out, f) < 0) {
@@ -933,29 +960,31 @@ static void draw_home(void)
 		text(cx, a.y + 144, size, focus == i + 1 ? TEXT : TEXT_DIM, CENTER, app_names[app]);
 	}
 #ifdef __SWITCH2__
-	/* Said at once, not only when the browser is asked for (launch()). */
-	{
-		static int none = -1;
+	/* Said at once, not only when the browser is asked for (launch()): a
+	 * game that cannot lend its memory, or one that lends less than Mario
+	 * Kart World; and where the games tried are listed. */
+	if (!toast[0] || armGetSystemTick() > toast_until) {
+		int game = host_game();
 
-		if (none < 0) {
-			u64 sys = 0;
-
-			none = R_SUCCEEDED(svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) &&
-			       !sys;
-		}
-		if (none && (!toast[0] || armGetSystemTick() > toast_until))
-			text(W / 2, 676, 20, RGB(0xF2, 0x8B, 0x82), CENTER,
-			     "This game cannot lend Firefox its memory: start hbmenu from another game");
+		if (game == GAME_NONE)
+			text(W / 2, 680, 20, RGB(0xF2, 0x8B, 0x82), CENTER,
+			     "This game cannot lend Firefox Ounce its memory: start hbmenu from another game");
+		else if (game == GAME_OTHER)
+			text(W / 2, 680, 20, RGB(0xF2, 0xC0, 0x6B), CENTER,
+			     "Firefox Ounce works best when hbmenu is started from Mario Kart World");
+		if (game != GAME_MKW)
+			text(W / 2, 706, 18, TEXT_DIM, CENTER, "Games tested: " GAMES_URL);
 	}
 #endif
 }
 
 /* Settings: rows, some under a heading. */
-enum { S_KEYS, S_HIRES, S_DIAG, S_DISK, S_PRIO, S_SPACE, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET, ROWS };
+enum { S_KEYS, S_UPDATES, S_CHECK, S_HIRES, S_DIAG, S_SPACE, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET,
+       ROWS };
 
 /* Where the rows are on the page of the settings, which is taller than the
  * screen: it scrolls so that the row with the focus is seen. */
-static const int settings_top[ROWS] = { 156, 288, 420, 500, 580, 712, 792, 872, 952, 1032 };
+static const int settings_top[ROWS] = { 156, 288, 368, 500, 632, 764, 844, 924, 1004, 1084 };
 static int settings_scroll;
 
 static int row_y(int i)
@@ -1073,6 +1102,11 @@ static void draw_settings(void)
 	line(1064, row_y(S_KEYS) + 26, 1078, row_y(S_KEYS) + 40, 4, TEXT_DIM);
 	line(1064, row_y(S_KEYS) + 54, 1078, row_y(S_KEYS) + 40, 4, TEXT_DIM);
 
+	text(192, row_y(S_UPDATES) - 14, 20, ACCENT, LEFT, "Updates");
+	row(S_UPDATES, "Check for updates", "When the launcher starts, on github.com/" UPDATE_REPO);
+	switch_widget(1024, row_y(S_UPDATES) + 21, settings.check_updates);
+	row(S_CHECK, "Check now", "Firefox Ounce " GX_VERSION);
+
 	text(192, row_y(S_HIRES) - 14, 20, ACCENT, LEFT, "Screen");
 #ifdef __SWITCH2__
 	row(S_HIRES, "4K on a TV", "Sharper in the dock; 1080p is faster");
@@ -1084,10 +1118,6 @@ static void draw_settings(void)
 	text(192, row_y(S_DIAG) - 14, 20, ACCENT, LEFT, "Advanced");
 	row(S_DIAG, "Diagnostics", "Profiler and network errors in " GX_LOG);
 	switch_widget(1024, row_y(S_DIAG) + 21, settings.diagnostics);
-	row(S_DISK, "Background disk reads", "The SD card is read without stopping other work");
-	switch_widget(1024, row_y(S_DISK) + 21, settings.async_disk);
-	row(S_PRIO, "Thread priorities", "Display, video and sound go before page scripts");
-	switch_widget(1024, row_y(S_PRIO) + 21, settings.priorities);
 
 	text(192, row_y(S_SPACE) - 14, 20, ACCENT, LEFT, "Data");
 	{
@@ -1544,8 +1574,9 @@ static const struct {
 	int heading;
 	const char *a, *b;
 } help_lines[] = {
-	{ 1, "Faster when overclocked", NULL },
-	{ 0, "", "Pages load and scroll better with the CPU overclocked (sys-clk)" },
+	{ 1, "Which game", NULL },
+	{ 0, "Mario Kart World", "Start hbmenu from it: the most memory for pages" },
+	{ 0, "Others", "Games tested: " GAMES_URL },
 	{ 1, "In the browser", NULL },
 	{ 0, "Touch", "Tap, drag to scroll, two fingers to zoom" },
 	{ 0, "Right edge", "A finger there drags the scroll bar" },
@@ -1563,15 +1594,12 @@ static const struct {
 	{ 0, "Controls", "Browser, Keyboard & mouse or Controller (below)" },
 	{ 0, "Keyboard", "Types text into the page" },
 	{ 0, "Clipboard", "Copies what is selected, pastes where the text cursor is" },
-	{ 0, "Private", "Nothing is kept of it, and extensions are off" },
-	{ 0, "Leave", "Launcher comes back here, Quit closes Firefox Ounce" },
-	{ 1, "Games", NULL },
+	{ 1, "Control modes", NULL },
 	{ 0, "Keyboard & mouse", "The pad is a keyboard and a mouse; its keys are in Settings" },
 	{ 0, "Controller", "Pages see an Xbox controller: the Switch's B is its A" },
 	{ 0, "", "In that mode, hold + for the menu (a short press is Start)" },
 	{ 1, "Files", NULL },
 	{ 0, "Downloads", "Saved in the Downloads folder next to the program" },
-	{ 0, "Sending a file", "A page's file button shows the SD card's folders" },
 };
 #define HELP_COUNT ((int)(sizeof(help_lines) / sizeof(help_lines[0])))
 static int help_scroll;
@@ -1773,6 +1801,23 @@ static void upd_choose(int i)
 	upd_focus = 1;
 }
 
+/* Settings, "Check now": the answer is said even when there is nothing new. */
+static void check_now(void)
+{
+	if (us.state == UPDATE_DOWNLOADING)
+		return;
+	if (us.state == UPDATE_CHECKING) {
+		/* The check of the start is still going: its answer is said. */
+		upd_manual = 1;
+		say("Checking for updates...");
+		return;
+	}
+	upd_manual = 1;
+	upd_prompted = 0;
+	say("Checking for updates...");
+	update_check();
+}
+
 /* Each frame: what update.c has come to. 1 when the program was replaced
  * and is to be started again. */
 static int update_tick(void)
@@ -1875,7 +1920,7 @@ static void draw_hints(void)
 {
 	const char *h = dialog ? "A  Select     B  Cancel" :
 			picking ? "A  Choose     B  Cancel" :
-			screen == HOME ? "A  Open     X  Settings     +  Exit" :
+			screen == HOME ? "" :   /* the game's word goes there (draw_home()) */
 			screen == KEYS ? "A  Change     Y  Reset all     B  Back" :
 			screen == DOWNLOADS ? (download_count ? "A  Delete     B  Back" : "B  Back") :
 			screen == SITES ? (focus ? "A  Open     X  Edit     B  Back" : "A  Add     B  Back") :
@@ -1884,7 +1929,8 @@ static void draw_hints(void)
 			screen == WEB_APPS ? "A  Open full screen     B  Back" :
 			"A  Change     B  Back     +  Exit";
 
-	text(W / 2, H - 18, 20, TEXT_DIM, CENTER, h);
+	if (h[0])
+		text(W / 2, H - 18, 20, TEXT_DIM, CENTER, h);
 }
 
 static void draw_toast(void)
@@ -1934,7 +1980,7 @@ static void clear_data(void)
 static void reset_settings(void)
 {
 	memset(&settings, 0, sizeof(settings));
-	settings.async_disk = settings.priorities = settings.hires = settings.check_updates = 1;
+	settings.async_disk = settings.priorities = settings.check_updates = 1;
 	for (int i = 0; i < GX_INPUTS; i++)
 		settings.keys[i] = gx_inputs[i].default_key;
 	save_settings();
@@ -2281,17 +2327,17 @@ static int activate(void)
 		screen = KEYS;
 		focus = 0;
 		return NONE;
+	case S_UPDATES:
+		settings.check_updates = !settings.check_updates;
+		break;
+	case S_CHECK:
+		check_now();
+		return NONE;
 	case S_HIRES:
 		settings.hires = !settings.hires;
 		break;
 	case S_DIAG:
 		settings.diagnostics = !settings.diagnostics;
-		break;
-	case S_DISK:
-		settings.async_disk = !settings.async_disk;
-		break;
-	case S_PRIO:
-		settings.priorities = !settings.priorities;
 		break;
 	case S_SPACE:
 		profile_step(1);
@@ -2606,9 +2652,11 @@ int launcher_main(int argc, char **argv)
 	load_logos();
 	framebufferCreate(&fb, nwindowGetDefault(), PW, PH, PIXEL_FORMAT_RGBA_8888, 2);
 	framebufferMakeLinear(&fb);
-	/* No looking for updates: the releases on GitHub are still Chromium's,
-	 * and one would replace this program. */
-	if (access(gx_app_path(UPDATE_IMAGE), F_OK))
+	/* The releases of github.com/shodowlo/firefox-ounce (update.c): the
+	 * check also finds the image if it is not on the card yet. */
+	if (settings.check_updates)
+		update_check();
+	else if (access(gx_app_path(UPDATE_IMAGE), F_OK))
 		show_image_dialog();
 
 	while (appletMainLoop()) {
@@ -2671,10 +2719,6 @@ int launcher_main(int argc, char **argv)
 		}
 		if ((down & HidNpadButton_X) && screen == SITES && !dialog)
 			edit_site(focus);
-		if ((down & HidNpadButton_X) && screen == HOME && !dialog) {
-			screen = SETTINGS;
-			focus = 0;
-		}
 		if (down & HidNpadButton_A)
 			result = activate();
 		/* A finger: on a list that scrolls, a tap is a finger lifted where

@@ -54,7 +54,11 @@ for i in 1 2 3 4 5 6; do
   [ "$(wc -l <"$L")" = "$prev" ] && break
 done
 echo "closure: $(wc -l <"$L") libs"
-while read -r l; do [ -e "$l" ] && cp -Lu "$l" "$ROOT/lib/" 2>/dev/null; done <"$L"
+# Firefox's own (libxul.so, 161 MB) are in its tree already: not again in /lib.
+while read -r l; do
+  case "$l" in /usr/lib/firefox-esr/*) continue ;; esac
+  [ -e "$l" ] && cp -Lu "$l" "$ROOT/lib/" 2>/dev/null
+done <"$L"
 cp -L $LD "$ROOT/lib/ld-linux-aarch64.so.1" || exit 1
 # gx's own EGL/GLES (so firefox draws through OunceVK on the console)
 for g in libEGL.so.1 libGLESv2.so.2; do
@@ -123,7 +127,8 @@ if command -v xkbcli >/dev/null; then
   done
 fi
 
-size=$(( $(du -sm "$ROOT" | cut -f1) * 12 / 10 + 48 ))
+# Mounted read only (host_nx.c): room for ext4's own tables, not for files.
+size=$(( $(du -sm "$ROOT" | cut -f1) * 11 / 10 + 24 ))
 rm -f "$IMAGE"
 mke2fs -q -t ext4 -O ^has_journal -d "$ROOT" "$IMAGE" "${size}M" || exit 1
 echo "$IMAGE: ${size} MB"

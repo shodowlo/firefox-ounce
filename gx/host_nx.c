@@ -548,7 +548,7 @@ static int ro_open(void)
 	Handle session = smGetServiceOverride(smEncodeName("ldr:ro"));
 
 	if (session == INVALID_HANDLE) {
-		host_log("gx: no ldr:ro session from the Homebrew loader: start Firefox NX from hbmenu\n");
+		host_log("gx: no ldr:ro session from the Homebrew loader: start Firefox Ounce from hbmenu\n");
 		return -1;
 	}
 	serviceCreate(&ro, session);
@@ -563,7 +563,7 @@ static int ro_open(void)
 						 version, .in_send_pid = true);
 
 		if (R_FAILED(rc)) {
-			host_log("gx: this Firefox NX needs kaiHEN's RO with the process memory commands "
+			host_log("gx: this Firefox Ounce needs kaiHEN's RO with the process memory commands "
 				 "(%#x): use the usual firefox-ounce.nro with a stock kaiHEN\n", rc);
 			return -1;
 		}
@@ -6915,8 +6915,9 @@ static void mount_home(int disk)
 	else
 		host_log("gx: downloads go to %s\n", gx_app_path("Downloads"));
 
-	if (profile_mounted)
-		mount_extensions();
+	/* Chromium's extensions went to a folder of the card (mount_extensions());
+	 * Firefox keeps its own in its profile (/root/ffprofile/extensions). */
+	(void)mount_extensions;
 
 	/* The whole card, read only: where the files a page asks for are taken
 	 * from (the file picker, overlay.c). Nothing is read of it until then. */
@@ -9115,9 +9116,9 @@ static void say_crashed(void)
 	ErrorApplicationConfig c;
 
 	if (R_FAILED(errorApplicationCreate(&c,
-			ran_out ? "Firefox NX ran out of memory and has to close."
-				: "Firefox NX stopped working and has to close.",
-			ran_out ? "The page needed more memory than Firefox NX has.\n\n"
+			ran_out ? "Firefox Ounce ran out of memory and has to close."
+				: "Firefox Ounce stopped working and has to close.",
+			ran_out ? "The page needed more memory than Firefox Ounce has.\n\n"
 				  "The log is " GX_LOG ", next to the program."
 				: "The log is " GX_LOG ", next to the program.")))
 		return;
@@ -9134,7 +9135,7 @@ static int menu(PadState *pad)
 
 		if (drawn != choice) {
 			consoleClear();
-			printf("Firefox NX\n\n");
+			printf("Firefox Ounce\n\n");
 			for (int i = 0; i < command_count; i++) {
 				/* "[label] command" shows as its label. */
 				char *end = commands[i][0] == '[' ? strchr(commands[i], ']') : NULL;
@@ -10775,10 +10776,10 @@ static int enough_addresses(PadState *pad)
 	svcGetInfo(&size, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0);
 	if (size >= (256ULL << 30))
 		return 1;
-	printf("Firefox NX\n\n"
+	printf("Firefox Ounce\n\n"
 	       "Firefox needs a 39-bit address space, and this one is smaller\n"
 	       "(%lu GB of addresses, 512 GB are needed).\n\n"
-	       "Install Firefox NX as a forwarder with Sphaira, choosing a\n"
+	       "Install Firefox Ounce as a forwarder with Sphaira, choosing a\n"
 	       "39-bit address space for it, then start it from the HOME menu.\n\n"
 	       "+: quit\n", (unsigned long)(size >> 30));
 	while (appletMainLoop()) {

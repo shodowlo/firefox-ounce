@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds gx for the Nintendo Switch (an NRO for the Homebrew Menu, "Chromium NX")
+# Builds gx for the Nintendo Switch (an NRO for the Homebrew Menu, "Firefox Ounce")
 # and lays out what goes on the SD card in gx/dist-nx.
 #
 #   docker exec lkl-gx-nx bash /project/gx/build-nx.sh
@@ -305,45 +305,11 @@ ${CROSS}g++ -specs=$LIBNX/switch.specs -g $ARCH -Wl,-Map,"$OUT/gx.map" -Wl,--wra
 nacptool --create "Firefox Ounce" "shodowlo" "$VERSION" "$OUT/gx.nacp"
 elf2nro "$OUT/gx.elf" "$OUT/firefox-ounce.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
 
-# What the browser is started with on the console, on top of
-# chromium-full.cmd (build-chromium.sh):
-# - AutomationControlled: --remote-debugging-pipe (cdp.c) makes
-#   navigator.webdriver true, and YouTube then takes the browser for a robot
-#   and stops its videos.
-# - The features below work in the background for nothing here: models
-#   downloaded and run on the device (the log showed it trying to load one),
-#   hints fetched for pages, casting to other screens.
-# - BackForwardCache: a page left stays in memory, in case Back comes; a
-#   game of a page left for a video site in the same tab took its 1.5 GB
-#   along, and the guest ran out.
-# - GPU memory: textures come out of the host's heap (448 MB, also the GPU
-#   driver's and the video decoder's), which Chromium does not know of; a page
-#   of thousands of images filled it, and the GPU's context was lost. And no
-#   texture over 4096 pixels a side (the screen is 1280): the driver wants
-#   each in one piece of the heap, and a texture refused (while the heap had
-#   229 MB free, in pieces) lost the context too.
-# - No Sparkplug (V8's quick compiler): it writes code in small batches,
-#   and a page of code here is writable or executable by turns, each turn a
-#   fault and a remapping (gmem.c). YouTube went from 5000 turns to 1900,
-#   from 2.2 s of them to 1.1, its video stuttering less, and no page or
-#   benchmark was slower for it: the faster compilers do the hot code.
-# - No site isolation: one renderer for every site. In a single process
-#   Chromium stops when a site wants a renderer of its own
-#   (RenderProcessHostImpl::GetProcessHostForSiteInstance), which a download
-#   from "Save link as" did.
-NX_FLAGS="--disable-blink-features=AutomationControlled --disable-site-isolation-trials \
---disable-features=OptimizationHints,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,OnDeviceModelBackgroundDownload,MediaRouter,DialMediaRouteProvider,BackForwardCache \
---force-gpu-mem-available-mb=128 --force-gpu-mem-discardable-limit-mb=32 --force-max-texture-size=4096 --disable-gl-extensions=GL_EXT_disjoint_timer_query,GL_EXT_disjoint_timer_query_webgl2,GL_ARB_timer_query,GL_EXT_timer_query \
---js-flags=--no-sparkplug"
-# The Switch 2: no compiled code at all, since no fault reaches gx there
-# (host_nx.c, JS_FLAGS).
-[ -z "$SWITCH2" ] || NX_FLAGS="${NX_FLAGS%--js-flags=--no-sparkplug}--js-flags=--jitless"
-
 echo "== SD card"
 # Everything is in one folder of the card, sdmc:/switch/firefox-ounce: the
-# program, Chromium's root image, and the log it writes. Started as it is, it
-# runs Chromium; with DEV=1 the folder also gets programs.txt, a menu of what
-# to run, and the test programs build-pc.sh made.
+# program, Firefox's root image, its profile and the log it writes. Started
+# as it is, it runs the launcher; with DEV=1 the folder also gets
+# programs.txt, a menu of what to run, and the test programs build-pc.sh made.
 APP=$DIST/switch/firefox-ounce
 # A log left there from the console is put aside first: all of this is made anew.
 for log in "$APP"/*.log; do
@@ -370,24 +336,8 @@ if [ -n "${DEV:-}" ]; then
 -t /bin/hello
 EOF
 fi
-# Chromium: the whole browser, in its own image (chromium-full.ext4). The
-# launcher starts it with the command line of host_nx.c (DEFAULT_COMMAND),
-# which must say what this build of the image needs: the line below, which
-# the build checks. With DEV=1, programs.txt offers it too, after the tests.
-if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd" ]; then
-	cp "$PC_OUT/chromium-full-switch.ext4" "$APP/chromium-full.ext4"
-	# Its profile is profile.ext4 next to it, and its downloads Downloads/
-	# (host_nx.c, mount_home()). -c3: the browser is told of the three
-	# processors it runs on.
-	F="-w -b -c3 @chromium-full.ext4 =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd") $NX_FLAGS"
-	GPU="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu"
-	LINE="$F $GPU https://www.google.com/"
-	strings -n 200 "$OUT/gx.elf" | grep -qxF -- "$LINE" ||
-		echo "warning: DEFAULT_COMMAND (host_nx.c) is not the image's command line: $LINE"
-	if [ -n "${DEV:-}" ]; then
-		echo "[Chromium NX] $LINE" >>"$APP/programs.txt"
-		echo "[Chromium NX (no GPU)] $F --disable-gpu https://www.google.com/" >>"$APP/programs.txt"
-	fi
-fi
+# Firefox's image (firefox-full.ext4, made by firefox/build-firefox.sh) is
+# not copied here: it is put on the card once, and a release has it
+# (scripts/release.py takes it from firefox/).
 ls -la "$APP"
 echo "copy the contents of gx/dist-nx$SFX to the root of the SD card"

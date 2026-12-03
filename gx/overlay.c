@@ -685,7 +685,7 @@ static void draw(void)
 	}
 	begin_picture();
 	rrect(x, y, PANEL_W, h, 28, SURFACE);
-	text(x + 44, y + 54, 30, TEXT, LEFT, "Firefox NX");
+	text(x + 44, y + 54, 30, TEXT, LEFT, "Firefox Ounce");
 
 	row(R_FULL_SCREEN, "Full screen", full_screen ? "The page fills the screen" : "With the address bar");
 	switch_widget(x + PANEL_W - 44 - 64, row_y(R_FULL_SCREEN) + 9, full_screen);
@@ -712,8 +712,8 @@ static void draw(void)
 		rrect(bx, by, 110, 36, 18, on ? ACCENT : BUTTON);
 		text(bx + 55, by + 25, 20, on ? ACCENT_DARK : TEXT, CENTER, i ? "Paste" : "Copy");
 	}
-	row(R_QUIT, "Leave", FIRST_QUIT_BUTTON ? "Close Firefox NX" :
-			     W < 900 ? "To the launcher, or close" : "Back to the launcher, or close Firefox NX");
+	row(R_QUIT, "Leave", FIRST_QUIT_BUTTON ? "Close Firefox Ounce" :
+			     W < 900 ? "To the launcher, or close" : "Back to the launcher, or close Firefox Ounce");
 	for (int i = FIRST_QUIT_BUTTON; i < 2; i++) {
 		int bx = x + PANEL_W - 44 - (2 - i) * 120 + 10, by = row_y(R_QUIT) + 10;
 		int on = focus == R_QUIT && quit_focus == i;

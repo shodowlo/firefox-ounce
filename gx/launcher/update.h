@@ -1,5 +1,5 @@
 /*
- * update - new versions of Chromium NX from its releases on GitHub. See
+ * update - new versions of Firefox Ounce from its releases on GitHub. See
  * update.c.
  */
 #ifndef GX_UPDATE_H
@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include "../paths.h"
 
-#define UPDATE_REPO "shodowlo/chromium-nx"
+#define UPDATE_REPO "shodowlo/firefox-ounce"
 #define UPDATE_IMAGE GX_IMAGE
 /* The program's name in a release; on the card it may have another one
  * (paths.h), which an update keeps. */

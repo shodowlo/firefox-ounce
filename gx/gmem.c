@@ -1230,6 +1230,7 @@ static const struct program_fix {
 	uint32_t before[8];       /* the words up to it, the last being it */
 	int any_branch;           /* the one of them that is a b of any offset, or -1 */
 	uint32_t word;            /* what it becomes */
+	uint32_t after[4];        /* the words after it, if needed to tell it apart; 0 ends */
 } program_fixes[] = {
 	{ "/usr/lib/chromium/chromium", { 0x94ac238, 0x946bd68 },
 	  { 0x91002260u /* add x0, x19, #0x8 */, 0xa9424ff4u, 0xf9400bf5u, 0xa8c37bfdu,
@@ -1286,7 +1287,9 @@ static const struct program_fix {
 	  -1, 0x52800008u /* mov w8, #0 */ },
 	{ "/usr/lib/firefox-esr/libxul.so", { 0x6d9784c },
 	  { 0xd28001a9u, 0xf0fc9968u, 0x91132108u, 0xf2c00429u, 0x910023e1u, 0xf2e00049u, 0xa900a7e8u, 0x972eedfcu },
-	  -1, 0x52800020u /* mov w0, #1 */ },
+	  -1, 0x52800020u /* mov w0, #1 */,
+	  /* (three other preferences of 13 letters are read the same way) */
+	  { 0x14000002u /* b +8 */, 0x2a1f03e0u /* mov w0, wzr */ } },
 	/* And its pages of code one after the other: it leaves one out at
 	 * random now and then (and x11, x11, #1, added to its cursor), and RO's
 	 * 512 mappings, which neighbours can share, went on pieces of 64 KB.
@@ -1298,6 +1301,95 @@ static const struct program_fix {
 #endif
 };
 
+/* Firefox's files, from Debian's firefox-esr or from Mozilla's own build
+ * (/usr/lib/firefox): the same fixes. */
+static int fix_path_is(const char *fix, const char *path)
+{
+	static const char esr[] = "/usr/lib/firefox-esr/", rel[] = "/usr/lib/firefox/";
+
+	if (!strcmp(fix, path))
+		return 1;
+	return !strncmp(fix, esr, sizeof(esr) - 1) && !strncmp(path, rel, sizeof(rel) - 1) &&
+	       !strcmp(fix + sizeof(esr) - 1, path + sizeof(rel) - 1);
+}
+
+/* A word of a fix's site, without what differs from a build to the next: the
+ * offsets of branches and calls (b, bl), of adrp and adr, and the low part of
+ * an address added after an adrp (add #imm). */
+static uint32_t fix_mask(uint32_t w)
+{
+	if ((w & 0x7C000000u) == 0x14000000u)       /* b, bl */
+		return w & 0xFC000000u;
+	if ((w & 0x1F000000u) == 0x10000000u)       /* adr, adrp */
+		return w & 0x9F00001Fu;
+	if ((w & 0xFF800000u) == 0x91000000u)       /* add xd, xn, #imm */
+		return w & 0xFFC003FFu;
+	if ((w & 0x7E000000u) == 0x36000000u)       /* tbz, tbnz */
+		return w & 0xFFF8001Fu;
+	if ((w & 0x7E000000u) == 0x34000000u)       /* cbz, cbnz */
+		return w & 0xFF00001Fu;
+	if ((w & 0xFF000010u) == 0x54000000u)       /* b.cond */
+		return w & 0xFF00001Fu;
+	return w;
+}
+
+/* Where a conditional branch goes, in words from it (tbz, tbnz, cbz, cbnz,
+ * b.cond); 0 if it is none. */
+static int64_t fix_cond_target(uint32_t w)
+{
+	if ((w & 0x7E000000u) == 0x36000000u)
+		return (int64_t)((int32_t)(w << 13) >> 18);
+	if ((w & 0x7E000000u) == 0x34000000u || (w & 0xFF000010u) == 0x54000000u)
+		return (int64_t)((int32_t)(w << 8) >> 13);
+	return 0;
+}
+
+/* A build none of a fix's offsets[] knows: its site looked for in the code
+ * mapped, by its words without what moves (fix_mask()). Only a site found
+ * once is fixed; its offset is said, to be added to offsets[]. */
+static int fix_by_search(const struct program_fix *f, size_t i, const char *path, uint64_t addr,
+			 uint64_t off, uint64_t len)
+{
+	const uint32_t *code = (const uint32_t *)addr;
+	uint32_t want[8], last;
+	uint64_t n = len / 4, found = 0, count = 0, t0 = host_now_ns();
+
+	for (int k = 0; k < 8; k++)
+		want[k] = k == f->any_branch ? 0x14000000u : fix_mask(f->before[k]);
+	last = want[7];
+	for (uint64_t j = 7; j < n; j++) {
+		int k;
+
+		if (fix_mask(code[j]) != last && code[j] != f->word)
+			continue;
+		for (k = 0; k < 7; k++)
+			if ((k == f->any_branch ? code[j - 7 + k] & 0xFC000000u : fix_mask(code[j - 7 + k])) != want[k])
+				break;
+		for (int a = 0; k == 7 && a < 4 && f->after[a]; a++)
+			if (j + 1 + a >= n || fix_mask(code[j + 1 + a]) != fix_mask(f->after[a]))
+				k = 0;
+		if (k == 7 && ++count == 1)
+			found = j;
+	}
+	if (count != 1) {
+		host_log("gx: %s: the site of fix %zu found %lu times (%lu ms); left as it is\n", path, i,
+			 (unsigned long)count, (unsigned long)((host_now_ns() - t0) / 1000000));
+		return 0;
+	}
+	{
+		uint32_t *site = (uint32_t *)addr + found, word = f->word;
+		int64_t to = fix_cond_target(*site);
+
+		/* A branch made unconditional: to where this build's goes. */
+		if ((word & 0xFC000000u) == 0x14000000u && to)
+			word = 0x14000000u | ((uint32_t)to & 0x03FFFFFFu);
+		*site = word;
+	}
+	host_log("gx: %s fixed at %#lx (fix %zu, found in %lu ms: add it to its offsets)\n", path,
+		 (unsigned long)(off + found * 4), i, (unsigned long)((host_now_ns() - t0) / 1000000));
+	return 1;
+}
+
 static void fix_program(const char *path, uint64_t addr, uint64_t off, uint64_t len)
 {
 	for (size_t i = 0; i < sizeof(program_fixes) / sizeof(program_fixes[0]); i++) {
@@ -1305,9 +1397,9 @@ static void fix_program(const char *path, uint64_t addr, uint64_t off, uint64_t 
 		int seen = 0, done = 0;
 
 		if (!strcmp(f->path, "/usr/lib/firefox-esr/libxul.so#contiguous")) {
-			if (strcmp(path, "/usr/lib/firefox-esr/libxul.so") || !getenv("GX_JIT_CONTIGUOUS"))
+			if (!fix_path_is("/usr/lib/firefox-esr/libxul.so", path) || !getenv("GX_JIT_CONTIGUOUS"))
 				continue;
-		} else if (strcmp(path, f->path))
+		} else if (!fix_path_is(f->path, path))
 			continue;
 		for (int b = 0; b < 4 && f->offsets[b] && !done; b++) {
 			uint64_t at = f->offsets[b];
@@ -1332,8 +1424,11 @@ static void fix_program(const char *path, uint64_t addr, uint64_t off, uint64_t 
 			done = 1;
 			host_log("gx: %s fixed at %#lx (fix %zu)\n", path, (unsigned long)at, i);
 		}
-		if (seen && !done)
-			host_log("gx: %s is not a build its fix %zu knows; left as it is\n", path, i);
+		/* An offset of a build known, not this one's: looked for. A
+		 * library mapped in pieces is looked for in its code alone
+		 * (this is it). */
+		if (!done && (seen || !strcmp(f->path, path) || fix_path_is(f->path, path)))
+			fix_by_search(f, i, path, addr, off, len);
 	}
 }
 

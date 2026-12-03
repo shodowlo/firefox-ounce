@@ -1,12 +1,12 @@
 /*
- * update - new versions of Chromium NX from its releases on GitHub.
+ * update - new versions of Firefox Ounce from its releases on GitHub.
  *
  * Each release (scripts/release.py) has, besides its files, manifest.txt:
  *
  *	version=0.3.0
  *	tag=v0.3
  *	file=firefox-ounce.nro <size> <sha-256>
- *	file=chromium-full.ext4 <size> <sha-256>
+ *	file=firefox-full.ext4 <size> <sha-256>
  *
  * A file it does not know is left alone. The program is replaced where it is
  * and under the name it has (paths.c).
@@ -15,7 +15,7 @@
  * releases/latest/download/<name> to it) and, if that is not this version,
  * this version's own, to know what image goes with this program. The image
  * on the card is known by its SHA-256, worked out once and kept next to it
- * (chromium-full.ext4.sha256, with its size and date), so that 411 MB is not
+ * (firefox-full.ext4.sha256, with its size and date), so that 535 MB is not
  * read at every start. A file is downloaded only when the release's differs
  * from the card's: an update of the program alone does not bring the image
  * again.
