@@ -29,6 +29,10 @@ struct glwin_host {
 	 * from another thread than the guest's. May be NULL: then the host
 	 * does not call glwin_repaint(). */
 	void (*lock)(int on);
+	/* A badge in a corner (the microphone in use), as the pointer is: its
+	 * picture, where it goes, and a number that changes with it. May be
+	 * NULL, and give NULL. */
+	const uint32_t *(*badge)(int *x, int *y, int *width, int *height, unsigned *serial);
 };
 
 /* To be called before anything else here. */

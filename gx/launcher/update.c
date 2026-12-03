@@ -5,13 +5,11 @@
  *
  *	version=0.3.0
  *	tag=v0.3
- *	file=chromium-nx.nro <size> <sha-256>
- *	file=chromium-nx2.nro <size> <sha-256>
+ *	file=firefox-ounce.nro <size> <sha-256>
  *	file=chromium-full.ext4 <size> <sha-256>
  *
- * Each console takes its own program (UPDATE_PROGRAM, update.h: the Switch
- * 2's is chromium-nx2.nro) and the image; a file it does not know is left
- * alone.
+ * A file it does not know is left alone. The program is replaced where it is
+ * and under the name it has (paths.c).
  *
  * When the launcher starts it reads the newest release's (GitHub sends
  * releases/latest/download/<name> to it) and, if that is not this version,
@@ -43,7 +41,6 @@
 #include "update.h"
 #include "../version.h"
 
-#define APP_DIR "sdmc:/switch/chromium-nx"
 /* Where the releases are: <server><repository>/releases/. A test build is
  * given a server of its own (build-nx.sh, UPDATE_SERVER; or UPDATE_RELEASES,
  * the whole of it; scripts/release.py --local). */
@@ -122,7 +119,7 @@ static CURL *easy(const char *url)
 		return NULL;
 	curl_easy_setopt(c, CURLOPT_URL, url);
 	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);   /* GitHub sends files elsewhere */
-	curl_easy_setopt(c, CURLOPT_USERAGENT, "chromium-nx/" GX_VERSION);
+	curl_easy_setopt(c, CURLOPT_USERAGENT, "firefox-ounce/" GX_VERSION);
 	curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
 	return c;
@@ -273,7 +270,7 @@ static int hash_file(const char *path, char out[65])
 
 static void remember_hash(const char *path, const char *sha)
 {
-	char cache[256];
+	char cache[1100];
 	struct stat st;
 	FILE *f;
 
@@ -288,7 +285,7 @@ static void remember_hash(const char *path, const char *sha)
  * has not changed since. 0 if there is no such file. */
 static int file_hash(const char *path, char out[65])
 {
-	char cache[256], sha[65];
+	char cache[1100], sha[65];
 	unsigned long long size;
 	long long mtime;
 	struct stat st;
@@ -344,8 +341,8 @@ static void check(void *unused)
 
 	/* The image is read through only when a release has one to compare
 	 * it with. */
-	have = latest.ok || current.ok ? file_hash(APP_DIR "/" UPDATE_IMAGE, sha) :
-					 !access(APP_DIR "/" UPDATE_IMAGE, F_OK);
+	have = latest.ok || current.ok ? file_hash(gx_app_path(UPDATE_IMAGE), sha) :
+					 !access(gx_app_path(UPDATE_IMAGE), F_OK);
 	mutexLock(&lock);
 	status.newer = latest.ok && version_compare(latest.version, GX_VERSION) > 0;
 	snprintf(status.latest, sizeof(status.latest), "%s", latest.ok ? latest.version : "");
@@ -408,16 +405,16 @@ static int progress(void *arg, curl_off_t total, curl_off_t now, curl_off_t up_t
  * file, not another version's. */
 static void part_path(const struct entry *e, char *out, size_t room)
 {
-	snprintf(out, room, APP_DIR "/%s.%.12s.part", e->name, e->sha);
+	snprintf(out, room, "%s/%s.%.12s.part", gx_app_dir(), e->name, e->sha);
 }
 
 /* What other versions left of this file, half downloaded, goes. */
 static void forget_other_parts(const struct entry *e)
 {
-	char mine[256], path[300];
+	char mine[1024], path[1100];
 	size_t len = strlen(e->name);
 	struct dirent *d;
-	DIR *dir = opendir(APP_DIR);
+	DIR *dir = opendir(gx_app_dir());
 
 	part_path(e, mine, sizeof(mine));
 	while (dir && (d = readdir(dir))) {
@@ -425,7 +422,7 @@ static void forget_other_parts(const struct entry *e)
 
 		if (!strncmp(d->d_name, e->name, len) && d->d_name[len] == '.' && n > 5 &&
 		    !strcmp(d->d_name + n - 5, ".part")) {
-			snprintf(path, sizeof(path), APP_DIR "/%s", d->d_name);
+			snprintf(path, sizeof(path), "%s/%s", gx_app_dir(), d->d_name);
 			if (strcmp(path, mine))
 				remove(path);
 		}
@@ -437,7 +434,7 @@ static void forget_other_parts(const struct entry *e)
 /* One file of a release into its .part, checked. */
 static int download(const struct manifest *m, const struct entry *e)
 {
-	char url[256], part[256], sha[65];
+	char url[256], part[1024], sha[65];
 	struct stat st;
 	uint64_t resumed = 0;
 	CURLcode rc = CURLE_OK;
@@ -502,11 +499,12 @@ static int download(const struct manifest *m, const struct entry *e)
 /* The checked <name>.part takes the file's place. */
 static int install(const struct entry *e)
 {
-	char final[256], part[256], old[256];
+	char final[1024], part[1024], old[1040];
 
-	snprintf(final, sizeof(final), APP_DIR "/%s", e->name);
+	/* The program where it is, under the name it has. */
+	snprintf(final, sizeof(final), "%s", strcmp(e->name, UPDATE_PROGRAM) ? gx_app_path(e->name) : gx_self());
 	part_path(e, part, sizeof(part));
-	snprintf(old, sizeof(old), APP_DIR "/%s.old", e->name);
+	snprintf(old, sizeof(old), "%s.old", final);
 	remove(old);
 	if (!strcmp(e->name, UPDATE_PROGRAM))
 		rename(final, old);   /* the previous program is kept */
@@ -556,7 +554,7 @@ static void install_latest(void *unused)
 {
 	const struct entry *files[MAX_FILES];
 	char sha[65];
-	int count = 0, have = file_hash(APP_DIR "/" UPDATE_IMAGE, sha);
+	int count = 0, have = file_hash(gx_app_path(UPDATE_IMAGE), sha);
 
 	(void)unused;
 	for (int i = 0; i < latest.count; i++) {

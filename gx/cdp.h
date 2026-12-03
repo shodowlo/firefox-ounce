@@ -31,6 +31,7 @@ enum {
 	CDP_MOTION,       /* x, y: how far the mouse moves, in pixels */
 	CDP_CONTROL_KEY,  /* x: a key pressed with Control held (Ctrl+C, Ctrl+V), with a window */
 	CDP_SCROLL_FINE,  /* as CDP_SCROLL, in 256ths of Wayland's unit (Chromium makes one ~13 pixels) */
+	CDP_KEYMAP,       /* text: the keyboard's layout, as xkb names it ("us", "fr"...), with a window */
 };
 
 struct cdp_input {

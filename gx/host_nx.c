@@ -66,7 +66,7 @@
 
 /* Where everything is on the SD card: the root image next to the program, the
  * log, and programs.txt if there is to be a menu. */
-#define GX_DIR "sdmc:/switch/chromium-nx"
+#include "paths.h"   /* that folder */
 /* What runs when there is no programs.txt: the whole browser with its window
  * (-w) and the debugging pipe (-b), drawing with the GPU, V8 with its
  * compilers. build-nx.sh writes the same line, with the flags of its build of
@@ -141,7 +141,7 @@
 #define KERNEL_ARGS "mem=" STR(KERNEL_MEM_MB) "M loglevel=5 nohz=off"
 #define KERNEL_ARGS_NOHZ "mem=" STR(KERNEL_MEM_MB) "M loglevel=5"
 static const size_t kernel_mem = (size_t)KERNEL_MEM_MB << 20;
-static size_t peak_host_heap;
+static size_t peak_host_heap, peak_heap_all;
 extern int lkl_blk_sync;   /* gx/lkl/virtio_blk.c */
 /* Left to malloc for stacks (a megabyte a thread, eighty threads), libnx, the
  * GPU driver and the video decoder, whose pictures are here too: with 256 MB a
@@ -538,6 +538,10 @@ enum {
 	RO_UNMAP_PROCESS_CODE = 65102, RO_SET_PROCESS_PERMISSION = 65103,
 };
 static Service ro;
+static unsigned long jit_made, jit_unmade;   /* RO's mappings made and taken away, in all */
+/* What the JIT's turns cost (host_jit_report(), every 10 s): RO's calls and
+ * their time, the pauses of a process's threads, how many, and their time. */
+static volatile u64 ro_calls, ro_ns, pause_calls, pause_threads, pause_ns;
 
 static int ro_open(void)
 {
@@ -560,7 +564,7 @@ static int ro_open(void)
 
 		if (R_FAILED(rc)) {
 			host_log("gx: this Firefox NX needs kaiHEN's RO with the process memory commands "
-				 "(%#x): use the usual chromium-nx2.nro with a stock kaiHEN\n", rc);
+				 "(%#x): use the usual firefox-ounce.nro with a stock kaiHEN\n", rc);
 			return -1;
 		}
 		host_log("gx: kaiHEN's RO has the process memory commands (version %lu): memory as "
@@ -575,8 +579,16 @@ static Result ro_call3(u32 cmd, u64 a, u64 b, u64 c)
 	const struct {
 		u64 pid_placeholder, a, b, c;
 	} in = { 0, a, b, c };
+	u64 t0 = armGetSystemTick();
+	Result rc = serviceDispatchIn(&ro, cmd, in, .in_send_pid = true);
 
-	return serviceDispatchIn(&ro, cmd, in, .in_send_pid = true);
+	__atomic_add_fetch(&ro_calls, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&ro_ns, armTicksToNs(armGetSystemTick() - t0), __ATOMIC_RELAXED);
+	if (R_SUCCEEDED(rc) && cmd == RO_MAP_JIT_CODE)
+		jit_made++;
+	else if (R_SUCCEEDED(rc) && cmd == RO_UNMAP_JIT_CODE)
+		jit_unmade++;
+	return rc;
 }
 
 #ifdef GX_RO_MEMORY
@@ -1565,11 +1577,29 @@ int host_image_read(uint64_t off, void *buf, size_t len)
  * cannot be: V8 runs without its compilers (--jitless, JS_FLAGS).
  */
 #define IMAGE_WINDOW (1792UL << 20)   /* of the stack region, at most */
-#define STACKS_LEFT (640UL << 20)     /* of it, for the threads' stacks */
+/* Of it, for the threads' stacks: 2 MB each, and YouTube has 142 threads at
+ * once. With 384 kept (3 Dec), threads could not be made (0xdc01) and the
+ * system ended everything. With 640, the images' window is 1406 MB, and a
+ * second page's process (a private window) finds 388 MB of the 520 it is
+ * given: not started, and the window waits for ever. */
+#define STACKS_LEFT (640UL << 20)
 #define IMAGE_POOL (1536UL << 20)     /* of the heap, behind the images */
 #define PHYSICAL_LOW (768UL << 20)    /* memory left that is short */
 
 static u64 alias_lo, alias_hi, image_lo, image_hi;
+
+/* The kernel's memory for this process (its page tables...): 16 MB with Fall
+ * Guys, 64 with Mario Kart World. A fourth process of Firefox through the
+ * first ended everything (3 Dec): logged as it goes. */
+void host_system_resource_log(const char *when)
+{
+	u64 res = 0, res_used = 0;
+
+	svcGetInfo(&res, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+	svcGetInfo(&res_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+	host_log("gx: system resource (%s): %lu KB used of %lu\n", when, (unsigned long)(res_used >> 10),
+		 (unsigned long)(res >> 10));
+}
 static int physical_dirty;   /* fresh memory came with something in it */
 
 static int in_alias(u64 addr, u64 len)
@@ -1661,6 +1691,10 @@ static Result jit_map_one(size_t p, size_t n, size_t src)
  */
 #define JIT_MERGE_FROM 64
 #define JIT_CHUNKS_FROM 1500
+/* Trials (gx-extra.txt): GX_JIT_CHUNKS_FROM=n, the number of mappings from
+ * which a JIT's pages are made one with their neighbours; GX_JIT_RUNS=1, a
+ * run of pages turned to code mapped as one (not page by page) below it. */
+static int jit_chunks_from = -1, jit_runs = -1;
 
 /* Under mem_lock. In this order: a thread leaving a syscall says it runs
  * (nr = -1), then looks at the gate; so it is either paused here or waits. */
@@ -1681,7 +1715,26 @@ static int code_pause(Handle *paused)
 	 * the gate open, and ran a JIT's code that was away: the fault ended
 	 * the whole program (pages with much JavaScript, within a minute). */
 	__sync_synchronize();
-	return pause_now(paused, 1);
+	{
+		u64 t0 = armGetSystemTick();
+		int n = pause_now(paused, 1);
+
+		pause_calls++;
+		pause_threads += n;
+		pause_ns += armTicksToNs(armGetSystemTick() - t0);
+		return n;
+	}
+}
+
+void host_jit_report(void)
+{
+	static u64 c, n, pc, pt, pn;
+
+	host_log("gx: RO in 10 s: %lu calls, %lu ms; code pauses %lu, %lu threads, %lu ms\n",
+		 (unsigned long)(ro_calls - c), (unsigned long)((ro_ns - n) / 1000000),
+		 (unsigned long)(pause_calls - pc), (unsigned long)(pause_threads - pt),
+		 (unsigned long)((pause_ns - pn) / 1000000));
+	c = ro_calls; n = ro_ns; pc = pause_calls; pt = pause_threads; pn = pause_ns;
 }
 
 static void code_resume(Handle *paused, int n)
@@ -1703,16 +1756,24 @@ static Result jit_map(size_t p, size_t n, size_t src)
 
 	if (jit_count < JIT_MERGE_FROM)
 		return jit_map_one(p, n, src);
+	if (jit_chunks_from < 0) {
+		const char *e = getenv("GX_JIT_CHUNKS_FROM");
+
+		jit_chunks_from = e ? atoi(e) : JIT_CHUNKS_FROM;
+		jit_runs = getenv("GX_JIT_RUNS") != NULL;
+		host_log("gx: JIT mappings made one with their neighbours from %d; runs %s\n", jit_chunks_from,
+			 jit_runs ? "as one" : "page by page");
+	}
 	/*
 	 * A JIT's code a page at a time, and never made one with what is next
 	 * to it: a page written again then takes away no other page of code.
 	 * Only small pieces (a WebAssembly module has thousands of pages), and
 	 * while there are mappings and kernel records to spare.
 	 */
-	if (jit_code && jit_count < JIT_CHUNKS_FROM) {
+	if (jit_code && jit_count < jit_chunks_from) {
 		size_t done = 0;
 
-		if (n > 16)
+		if (n > 16 || jit_runs)
 			return jit_map_one(p, n, src);
 		for (rc = 0; done < n; done++)
 			if (R_FAILED(rc = jit_map_one(p + done, 1, src + done)))
@@ -2068,10 +2129,25 @@ static int image_commit(void *addr, size_t len, int prot)
 	return 0;
 }
 
+/* What making data costs (in 10 s, from gsys.c's report): the kernel's
+ * mapping, and clearing it. */
+static uint64_t dc_calls, dc_bytes, dc_map_ns, dc_clear_ns;
+
+void host_data_commit_report(void)
+{
+	static uint64_t c, b, m, z;
+
+	host_log("gx: data made in 10 s: %lu times, %lu MB; mapping %lu ms, clearing %lu ms\n",
+		 (unsigned long)(dc_calls - c), (unsigned long)((dc_bytes - b) >> 20),
+		 (unsigned long)((dc_map_ns - m) / 1000000), (unsigned long)((dc_clear_ns - z) / 1000000));
+	c = dc_calls; b = dc_bytes; m = dc_map_ns; z = dc_clear_ns;
+}
+
 /* ... the data: in the alias region, fresh memory. */
 static int data_commit(void *addr, size_t len, int prot)
 {
 	Result rc;
+	uint64_t t0 = host_now_ns(), t1;
 
 	if (prot & GX_PROT_EXEC) {
 		static int said;
@@ -2081,6 +2157,10 @@ static int data_commit(void *addr, size_t len, int prot)
 		return -1;
 	}
 	rc = svcMapPhysicalMemory(addr, len);
+	t1 = host_now_ns();
+	__atomic_add_fetch(&dc_map_ns, t1 - t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&dc_calls, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&dc_bytes, len, __ATOMIC_RELAXED);
 	if (R_FAILED(rc)) {
 		u64 total = 0, used = 0;
 
@@ -2091,12 +2171,15 @@ static int data_commit(void *addr, size_t len, int prot)
 			 (unsigned long)(len >> 10), (unsigned long)((total - used) >> 20));
 		return -1;
 	}
-	/* Fresh memory is cleared by the kernel; if ever not, here. */
-	if (physical_dirty || *(volatile u64 *)addr || ((volatile u64 *)((uint8_t *)addr + len))[-1]) {
-		if (!physical_dirty++)
-			host_log("gx: fresh memory is not cleared: cleared here\n");
-		memset(addr, 0, len);
-	}
+	/* Fresh memory is not cleared by the Switch 2's kernel: cleared here,
+	 * always. Looking at its first and last word was not enough: started
+	 * again from the Homebrew loader, the pages are the last run's, and
+	 * one whose ends were zero gave the guest what it took for zeros
+	 * (ld.so's own data), and the start crashed now and then. */
+	if (!physical_dirty++)
+		host_log("gx: fresh memory is cleared here (the kernel does not)\n");
+	memset(addr, 0, len);
+	__atomic_add_fetch(&dc_clear_ns, host_now_ns() - t1, __ATOMIC_RELAXED);
 	if (kernel_perm(prot) != Perm_Rw &&
 	    R_FAILED(rc = svcSetMemoryPermission(addr, len, kernel_perm(prot)))) {
 		host_log("gx: protection %d of %p+%#lx failed (%#x)\n", prot, addr, (unsigned long)len, rc);
@@ -2412,6 +2495,19 @@ void *host_reserve(size_t *len)
 			 (unsigned long)((image_hi - image_lo) >> 20), (unsigned long)(size >> 20),
 			 (unsigned long)((fake_heap_end - fake_heap_start) >> 20));
 	}
+	/* Which game lends its process, and what it allows: games differ, and
+	 * gx needs much (svcGetInfo, which the game's process may use). */
+	{
+		u64 program = 0, total = 0, sys = 0, sys_used = 0;
+
+		svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&sys_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+		host_log("gx: the game lending its process: %016lx; memory %lu MB in all, system resource "
+			 "%lu MB (%lu KB used)\n", (unsigned long)program, (unsigned long)(total >> 20),
+			 (unsigned long)(sys >> 20), (unsigned long)(sys_used >> 10));
+	}
 	return arena;
 }
 #endif
@@ -2620,9 +2716,20 @@ void host_shared_free(int handle)
 /* The pool of the images and the large reservations out of the alias region
  * (RO_POOL, the heap's top: __libnx_initheap()) besides the host's own. */
 #define HOST_HEAP (6144UL << 20)
+/* The least the host keeps when the game lends a smaller process: the
+ * images' pool and 2 GB of heap. */
+#define HOST_HEAP_FLOOR (RO_POOL + (2048UL << 20))
 #else
-#define HOST_HEAP (3072UL << 20)
+#define HOST_HEAP (4608UL << 20)
+/* The heap holds the pool of the images (1536 MB), the kernel's memory
+ * (192 MB) and the host's own, the GPU driver's included (1025 MB at most
+ * seen, Firefox through Mario Kart World with tabs and video): 2753 MB.
+ * With 2048 MB, vkCreateDevice failed (VK_ERROR_OUT_OF_DEVICE_MEMORY) and the
+ * screen stayed black. */
+#define HOST_HEAP_FLOOR (3328UL << 20)
 #endif
+/* What the guest's data should have at least, if the host can spare it. */
+#define GUEST_WANT (4096UL << 20)
 #elif defined(GX_NO_SHARED)
 /* A Switch 1 build without shared memory, as the Switch 2 (tests). */
 #define HEAP_WORTH_SHARING (~0UL)
@@ -2666,6 +2773,25 @@ static void heap_take_from_shared(size_t more)
 	shared_budget -= more;
 }
 
+#ifdef __SWITCH2__
+/* The heap as malloc() has it, cleared as it grows. newlib's calloc() takes
+ * what comes fresh from sbrk for zeros and does not clear it; but started
+ * again from the Homebrew loader (Quit, then Firefox again), the heap is the
+ * one the last run left, never given back to the kernel, with all its data:
+ * structures meant to start at zero did not, and the next start crashed
+ * now and then, early (-Wl,--wrap=_sbrk_r). */
+void *__real__sbrk_r(struct _reent *r, ptrdiff_t incr);
+
+void *__wrap__sbrk_r(struct _reent *r, ptrdiff_t incr)
+{
+	void *p = __real__sbrk_r(r, incr);
+
+	if (p != (void *)-1 && incr > 0)
+		memset(p, 0, incr);
+	return p;
+}
+#endif
+
 void __libnx_initheap(void)
 {
 	extern char *fake_heap_start, *fake_heap_end;
@@ -2696,6 +2822,26 @@ void __libnx_initheap(void)
 
 			if (R_SUCCEEDED(svcSetHeapSize(&base, total - out)))
 				size -= out;
+		}
+		/* Games lend processes of different sizes: through Mario Kart World
+		 * the guest had 4217 MB for its data, through Bomb Rush Cyberfunk
+		 * 1495 MB, too little for Firefox (3243 MB committed at most seen).
+		 * The host gives back part of its heap then, down to HOST_HEAP_FLOOR. */
+		if (region && region <= (u64)addr) {
+			u64 avail = 0, used = 0, guest, more;
+			void *base;
+
+			svcGetInfo(&avail, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+			svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+			guest = avail > used ? avail - used : 0;
+			if (guest < GUEST_WANT && size > HOST_HEAP_FLOOR) {
+				more = GUEST_WANT - guest;
+				if (more > size - HOST_HEAP_FLOOR)
+					more = size - HOST_HEAP_FLOOR;
+				more &= ~0x1fffffUL;
+				if (more && R_SUCCEEDED(svcSetHeapSize(&base, (u64)addr + size - region - more)))
+					size -= more;
+			}
 		}
 #ifdef GX_RO_MEMORY
 		/* The pool of the images, the top of the heap, out of newlib's
@@ -2834,6 +2980,34 @@ static Mutex ended_lock;
 
 static void forget_thread(Handle handle);
 
+#ifdef __SWITCH2__
+/* Every thread start_thread() made and that is not buried yet: leaving to
+ * the loader closes those that ended there (loader_exit()). */
+#define START_SLOTS 1024
+static struct start *volatile start_slots[START_SLOTS];
+
+static void start_slot_add(struct start *s)
+{
+	for (int i = 0; i < START_SLOTS; i++) {
+		struct start *expected = NULL;
+
+		if (__atomic_compare_exchange_n(&start_slots[i], &expected, s, 0, __ATOMIC_SEQ_CST,
+						__ATOMIC_SEQ_CST))
+			return;
+	}
+}
+
+static void start_slot_del(struct start *s)
+{
+	for (int i = 0; i < START_SLOTS; i++)
+		if (start_slots[i] == s)
+			__atomic_store_n(&start_slots[i], NULL, __ATOMIC_SEQ_CST);
+}
+#else
+static void start_slot_add(struct start *s) { (void)s; }
+static void start_slot_del(struct start *s) { (void)s; }
+#endif
+
 static void bury_threads(void)
 {
 	struct start *s;
@@ -2862,6 +3036,7 @@ static void bury_threads(void)
 			continue;
 		}
 		forget_thread(s->thread.handle);
+		start_slot_del(s);
 		threadClose(&s->thread);
 		stack_give(s->stack_mem, s->stack_size);
 		free(s);
@@ -2879,6 +3054,21 @@ static struct {
 	const char *what;
 } known[MAX_KNOWN];
 static int known_count;
+
+/* Threads of the host's, made with threadCreate() and running to the end:
+ * closed when leaving to the loader (loader_exit()), which gives back their
+ * stacks. A Thread whose handle is 0 was closed already. */
+static Thread *kept_threads[32];
+static int kept_count;
+
+static void keep_thread(Thread *t)
+{
+	for (int i = 0; i < kept_count; i++)
+		if (kept_threads[i] == t)
+			return;
+	if (kept_count < 32)
+		kept_threads[kept_count++] = t;
+}
 
 static void know_thread(Handle handle, const char *what)
 {
@@ -2962,9 +3152,12 @@ static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 		 * frames a second with no thread above 40% of a processor). */
 		svcSetThreadCoreMask(s->thread.handle, core, cores);
 		know_thread(s->thread.handle, "ours");
+		start_slot_add(s);
 		rc = threadStart(&s->thread);
-		if (R_FAILED(rc))
+		if (R_FAILED(rc)) {
+			start_slot_del(s);
 			threadClose(&s->thread);
+		}
 	}
 	if (R_FAILED(rc)) {
 		host_log("gx: cannot start a thread (%#x), with %d of them\n", rc, count_threads());
@@ -2992,12 +3185,30 @@ struct library_thread {
 	void *arg;
 };
 
+/* Their Threads (libounce's, in its pthread), for leaving to the loader:
+ * closed once ended, which gives back their stacks (loader_exit()). */
+#define LIBRARY_THREADS 256
+static Thread *volatile library_threads[LIBRARY_THREADS];
+
+static void library_thread_add(Thread *t)
+{
+	for (int i = 0; i < LIBRARY_THREADS; i++) {
+		Thread *expected = NULL;
+
+		if (__atomic_compare_exchange_n(&library_threads[i], &expected, t, 0, __ATOMIC_SEQ_CST,
+						__ATOMIC_SEQ_CST))
+			return;
+	}
+}
+
 static void *library_thread_start(void *p)
 {
 	struct library_thread t = *(struct library_thread *)p;
 
 	free(p);
 	svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, cores);
+	know_thread(threadGetCurHandle(), "library");
+	library_thread_add(threadGetSelf());
 	return t.func(t.arg);
 }
 
@@ -3261,8 +3472,17 @@ uint64_t host_now_ns(void) { return armTicksToNs(armGetSystemTick()); }
 
 uint64_t host_hwcap(int which)
 {
+#ifdef __SWITCH2__
+	/* The Cortex-A78C of the Switch 2 (ARMv8.2): what the A57 has, and
+	 * atomics, half-precision floats (and in vectors), rounding doubling
+	 * multiplies, RCpc loads, DC CVAP, dot products, SSBS. Told it was the
+	 * Switch 1's, a program took the slower ways, and one that looks may
+	 * take it for another machine than it runs on. */
+	return which ? 0 : 0xfb | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 12 | 1 << 15 | 1 << 16 | 1 << 20 | 1 << 28;
+#else
 	/* The Cortex-A57 of the Switch: fp, asimd, aes, pmull, sha1, sha2, crc32. */
 	return which ? 0 : 0xfb;
+#endif
 }
 
 /* ---------- host functions for the guest: EGL and GLES ---------- */
@@ -3462,7 +3682,8 @@ static void gl_lock(int on)
 		mutexUnlock(&gl_screen_lock);
 }
 
-static const struct glwin_host gl_host = { gl_raw, gl_screen, gl_presented, overlay_picture, gl_cursor, gl_lock };
+static const struct glwin_host gl_host = { gl_raw, gl_screen, gl_presented, overlay_picture, gl_cursor, gl_lock,
+					    overlay_badge };
 
 /* The guest's windows are glwin.c's: it puts them together on the screen. */
 static EGLSurface gl_create_window_surface(EGLDisplay dpy, EGLConfig config, void *window,
@@ -3633,9 +3854,12 @@ static EGLContext gl_create_context(EGLDisplay dpy, EGLConfig config, EGLContext
 	return ret;
 }
 
+static void pr_forget(EGLContext c);
+
 static EGLBoolean gl_destroy_context(EGLDisplay dpy, EGLContext context)
 {
 	host_log("gx: gl: context %p destroyed\n", context);
+	pr_forget(context);
 	return eglDestroyContext(dpy, context);
 }
 
@@ -3751,6 +3975,12 @@ static void gl_tex_image_2d(GLenum target, GLint level, GLint internal, GLsizei 
 #define PAGE_BOOST_NS 20000000000ULL
 
 static volatile u64 startup_until, page_until;   /* host_now_ns() */
+static volatile u64 last_input_ns;
+/* While the user does something, and for this long after: it was measured
+ * (2 Dec) that the boost makes JavaScript 40% faster and pages load in two
+ * thirds of the time, the GPU keeping 60 pictures a second. A page only
+ * read, a video only watched: the usual speed (heat, the battery). */
+#define INPUT_BOOST_NS 10000000000ULL
 
 /* A page loaded ends the start's boost too: the browser has started. */
 void host_busy(int on)
@@ -3807,8 +4037,19 @@ static int firefox_busy(u64 now)
 static void boost_tick(void)
 {
 	static int boosted, broken;
+	int forced;
 	u64 now = host_now_ns();
-	int want = firefox_busy(now) || now < startup_until || now < page_until;
+	int want = firefox_busy(now) || now < startup_until || now < page_until ||
+		   (last_input_ns && now - last_input_ns < INPUT_BOOST_NS);
+
+	/* GX_BOOST=always or never (trials). */
+	{
+		const char *b = getenv("GX_BOOST");
+
+		forced = !b ? -1 : !strcmp(b, "always") ? 1 : !strcmp(b, "never") ? 0 : -1;
+	}
+	if (forced >= 0)
+		want = forced;
 
 	if (broken || want == boosted)
 		return;
@@ -3967,6 +4208,14 @@ static void audio_feed(void *arg)
 			st->taken += n;
 		}
 		mutexUnlock(&audio_lock);
+		/* The overlay's Sound volume (overlay.c's Settings). */
+		{
+			int volume = overlay_settings()->volume;
+
+			if (volume != 100)
+				for (u64 i = 0; i < have * 2; i++)
+					mix[i] = mix[i] * volume / 100;
+		}
 		for (u64 i = 0; i < have * 2; i++)
 			out[i] = mix[i] > 32767 ? 32767 : mix[i] < -32768 ? -32768 : (s16)mix[i];
 		memset(out + have * 2, 0, (AUDIO_CHUNK - have) * 4);
@@ -3982,7 +4231,7 @@ static void audio_feed(void *arg)
 
 		buffers[next].next = NULL;
 		buffers[next].buffer_size = AUDIO_CHUNK * 4;
-		buffers[next].data_size = AUDIO_CHUNK * 4;
+		buffers[next].data_size = have * 4;   /* short, it plays short: padded with silence, it made holes */
 		buffers[next].data_offset = 0;
 		if (R_FAILED(audoutAppendAudioOutBuffer(&buffers[next]))) {
 			svcSleepThread(10000000ULL);
@@ -4020,6 +4269,7 @@ static long gx_audio_stream_open(long rate, long channels)
 		if (R_SUCCEEDED(rc)) {
 			svcSetThreadCoreMask(thread.handle, -3, cores);
 			know_thread(thread.handle, "audio");
+			keep_thread(&thread);
 			rc = threadStart(&thread);
 		}
 		audio_started = R_SUCCEEDED(rc);
@@ -4059,14 +4309,24 @@ static long gx_audio_stream_write(long id, const s16 *frames, long count)
 	return count;
 }
 
+/*
+ * A stream's frames not played yet: in its ring, and in the chunks the system
+ * has (shared by all). id + AUDIO_RING_ONLY: in its ring only (what
+ * guest/asound.c says there is room for).
+ */
+#define AUDIO_RING_ONLY 1000
 static long gx_audio_stream_queued(long id)
 {
 	long queued;
+	int ring_only = id >= AUDIO_RING_ONLY;
 
+	if (ring_only)
+		id -= AUDIO_RING_ONLY;
 	if (id < 0 || id >= AUDIO_STREAMS)
 		return 0;
 	mutexLock(&audio_lock);
-	queued = (long)(audio_streams[id].written - audio_streams[id].taken) + (long)audio_pending * AUDIO_CHUNK;
+	queued = (long)(audio_streams[id].written - audio_streams[id].taken) +
+		 (ring_only ? 0 : (long)audio_pending * AUDIO_CHUNK);
 	mutexUnlock(&audio_lock);
 	return queued;
 }
@@ -4091,6 +4351,162 @@ static void gx_audio_stream_close(long id)
 	audio_streams[id].used = 0;
 	mutexUnlock(&audio_lock);
 	host_log("gx: audio: stream %ld closed\n", id);
+}
+
+/*
+ * The microphone: the console's own ("BuiltInHeadset" for audin:u, which the
+ * game's process may open: Mario Kart World's does), 48 kHz, two channels of
+ * 16 bits. A thread takes it 10 ms at a time into a ring of a second, which
+ * the guest's libasound reads (snd_pcm_readi() of a capture stream: Firefox's
+ * getUserMedia). One reader at a time; nothing is heard until it opens.
+ */
+#define CAPTURE_RING 48000
+#define CAPTURE_CHUNK 480      /* frames: 10 ms */
+#define CAPTURE_BUFFERS 8      /* 80 ms ahead: 40 were short when Firefox was busy */
+
+static Mutex capture_lock;
+static s16 capture_ring[CAPTURE_RING * 2];
+static u64 capture_written, capture_taken;
+static volatile int capture_on;
+static Thread capture_thread;
+
+static void capture_feed(void *arg)
+{
+	static s16 pcm[CAPTURE_BUFFERS][0x1000 / 2] __attribute__((aligned(0x1000)));
+	static AudioInBuffer buf[CAPTURE_BUFFERS];
+	int quiet = 0;
+
+	(void)arg;
+	for (int b = 0; b < CAPTURE_BUFFERS; b++) {
+		buf[b].next = NULL;
+		buf[b].buffer = pcm[b];
+		buf[b].buffer_size = sizeof(pcm[b]);
+		buf[b].data_size = CAPTURE_CHUNK * 4;
+		buf[b].data_offset = 0;
+		audinAppendAudioInBuffer(&buf[b]);
+	}
+	while (capture_on) {
+		AudioInBuffer *done = NULL;
+		u32 released = 0;
+
+		if (R_FAILED(audinWaitCaptureFinish(&done, &released, 100000000ULL)) || !done) {
+			if (++quiet == 20)
+				host_log("gx: microphone: nothing for 2 s\n");
+			continue;
+		}
+		quiet = 0;
+		mutexLock(&capture_lock);
+		{
+			u64 frames = done->data_size / 4;
+			const s16 *in = (const s16 *)done->buffer;
+			/* The overlay's Microphone volume; turned off while a page
+			 * listens, silence. */
+			int gain = overlay_settings()->microphone ? overlay_settings()->mic_volume : 0;
+
+			for (u64 i = 0; i < frames; i++) {
+				s16 *f = capture_ring + (capture_written + i) % CAPTURE_RING * 2;
+
+				for (int c = 0; c < 2; c++) {
+					int v = in[i * 2 + c] * gain / 100;
+
+					f[c] = v > 32767 ? 32767 : v < -32768 ? -32768 : (s16)v;
+				}
+			}
+			capture_written += frames;
+			if (capture_written - capture_taken > CAPTURE_RING)
+				capture_taken = capture_written - CAPTURE_RING;   /* not read in time: the oldest go */
+		}
+		mutexUnlock(&capture_lock);
+		audinAppendAudioInBuffer(done);
+	}
+}
+
+/* 0, or -1 if there is no microphone (or it is in use). */
+static long gx_audio_capture_open(long rate, long channels)
+{
+	Result rc;
+
+	(void)rate;
+	(void)channels;
+	if (capture_on)
+		return -1;
+	/* Turned off in the overlay: pages are told there is no microphone. */
+	if (!overlay_settings()->microphone) {
+		host_log("gx: microphone: off in the settings\n");
+		return -1;
+	}
+	rc = audinInitialize();
+	if (R_SUCCEEDED(rc))
+		rc = audinStartAudioIn();
+	if (R_FAILED(rc)) {
+		host_log("gx: microphone: not there (%#x)\n", rc);
+		audinExit();
+		return -1;
+	}
+	mutexLock(&capture_lock);
+	capture_written = capture_taken = 0;
+	mutexUnlock(&capture_lock);
+	capture_on = 1;
+	rc = threadCreate(&capture_thread, capture_feed, NULL, NULL, 0x8000, 0x28, -2);
+	if (R_SUCCEEDED(rc)) {
+		know_thread(capture_thread.handle, "microphone");
+		keep_thread(&capture_thread);
+		rc = threadStart(&capture_thread);
+	}
+	if (R_FAILED(rc)) {
+		capture_on = 0;
+		audinStopAudioIn();
+		audinExit();
+		return -1;
+	}
+	overlay_badge_on(1);   /* a page listens: the badge in the corner */
+	host_log("gx: microphone: on (%u Hz, %u channels)\n", audinGetSampleRate(), audinGetChannelCount());
+	return 0;
+}
+
+/* Frames there to be read. */
+static long gx_audio_capture_avail(void)
+{
+	long n;
+
+	mutexLock(&capture_lock);
+	n = (long)(capture_written - capture_taken);
+	mutexUnlock(&capture_lock);
+	return n;
+}
+
+/* Up to count frames (two samples of 16 bits each) into frames: how many. */
+static long gx_audio_capture_read(s16 *frames, long count)
+{
+	long n;
+
+	mutexLock(&capture_lock);
+	n = (long)(capture_written - capture_taken);
+	if (n > count)
+		n = count;
+	for (long i = 0; i < n; i++) {
+		const s16 *f = capture_ring + (capture_taken + i) % CAPTURE_RING * 2;
+
+		frames[i * 2] = f[0];
+		frames[i * 2 + 1] = f[1];
+	}
+	capture_taken += n;
+	mutexUnlock(&capture_lock);
+	return n;
+}
+
+static void gx_audio_capture_close(void)
+{
+	if (!capture_on)
+		return;
+	capture_on = 0;
+	threadWaitForExit(&capture_thread);
+	threadClose(&capture_thread);
+	memset(&capture_thread, 0, sizeof(capture_thread));   /* closed (loader_exit()) */
+	audinStopAudioIn();
+	audinExit();
+	overlay_badge_on(0);
+	host_log("gx: microphone: off\n");
 }
 
 /* The one stream of a guest libasound from before there were several. */
@@ -4771,6 +5187,59 @@ static void (*ol_draw_arrays)(GLenum, GLint, GLsizei);
 static GLenum ol_asked = GL_LESS, ol_set = GL_LESS;
 static int ol_blend, ol_mask = 1;
 
+/*
+ * Primitive restart for lists of primitives left off in the driver. WebGL 2
+ * has it on for every draw (GL_PRIMITIVE_RESTART_FIXED_INDEX), and the
+ * driver (Zink on NVK) can only do it for strips: each draw of triangles with
+ * it on had its indices read back from the GPU's buffer and written again by
+ * the processor (Mesa's u_vbuf, util_prim_restart_convert_to_direct()), a
+ * quarter of the time of a game in a page (Subway Surfers, 30 frames a
+ * second). In a list, the index that restarts only ends a primitive not
+ * finished, which no page draws on purpose. What the guest asks is kept for
+ * each context, and given to the driver before a strip or a fan only.
+ * GX_GL_LIST_RESTART=1: as asked.
+ */
+#define PR_CONTEXTS 64
+static struct { EGLContext ctx; signed char wanted, driver; } pr_tab[PR_CONTEXTS];
+static int pr_on = -1;
+
+static int pr_enabled(void)
+{
+	if (pr_on < 0) {
+		pr_on = !getenv("GX_GL_LIST_RESTART");
+		host_log("gx: gl: primitive restart %s\n", pr_on ? "for strips and fans only" : "as asked");
+	}
+	return pr_on;
+}
+
+/* The current context's, made at its first use; NULL: as asked. */
+static int pr_entry(void)
+{
+	EGLContext c = eglGetCurrentContext();
+
+	if (c == EGL_NO_CONTEXT || !pr_enabled())
+		return -1;
+	for (int i = 0; i < PR_CONTEXTS; i++)
+		if (pr_tab[i].ctx == c)
+			return i;
+	for (int i = 0; i < PR_CONTEXTS; i++) {
+		EGLContext none = NULL;
+
+		if (__atomic_compare_exchange_n(&pr_tab[i].ctx, &none, c, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+			pr_tab[i].wanted = pr_tab[i].driver = 0;
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void pr_forget(EGLContext c)
+{
+	for (int i = 0; i < PR_CONTEXTS; i++)
+		if (pr_tab[i].ctx == c)
+			__atomic_store_n(&pr_tab[i].ctx, NULL, __ATOMIC_SEQ_CST);
+}
+
 static void ol_before_draw(void)
 {
 	GLenum want = ol_asked == GL_LEQUAL && !ol_blend && ol_mask ? GL_LESS : ol_asked;
@@ -4792,6 +5261,14 @@ static void olw_enable(GLenum c)
 {
 	if (c == GL_BLEND)
 		ol_blend = 1;
+	if (c == 0x8D69 /* GL_PRIMITIVE_RESTART_FIXED_INDEX */) {
+		int i = pr_entry();
+
+		if (i >= 0) {
+			pr_tab[i].wanted = 1;
+			return;
+		}
+	}
 	ol_enable(c);
 }
 
@@ -4799,7 +5276,47 @@ static void olw_disable(GLenum c)
 {
 	if (c == GL_BLEND)
 		ol_blend = 0;
+	if (c == 0x8D69) {
+		int i = pr_entry();
+
+		if (i >= 0) {
+			pr_tab[i].wanted = 0;
+			return;
+		}
+	}
 	ol_disable(c);
+}
+
+static GLboolean (*ol_is_enabled)(GLenum);
+static void (*ol_draw_range_elements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *);
+
+static GLboolean olw_is_enabled(GLenum c)
+{
+	if (c == 0x8D69) {
+		int i = pr_entry();
+
+		if (i >= 0)
+			return pr_tab[i].wanted;
+	}
+	return ol_is_enabled(c);
+}
+
+/* Before an indexed draw: restart in the driver for a strip or a fan that
+ * asks for it, never for a list (points, lines, triangles). */
+static void pr_before_draw(GLenum mode)
+{
+	int i = pr_entry(), need;
+
+	if (i < 0)
+		return;
+	need = pr_tab[i].wanted && mode != GL_POINTS && mode != GL_LINES && mode != GL_TRIANGLES;
+	if (need != pr_tab[i].driver) {
+		if (need)
+			ol_enable(0x8D69);
+		else
+			ol_disable(0x8D69);
+		pr_tab[i].driver = need;
+	}
 }
 
 static void olw_depth_mask(GLboolean m)
@@ -4808,16 +5325,68 @@ static void olw_depth_mask(GLboolean m)
 	ol_depth_mask(m);
 }
 
+/*
+ * GX_GL_DRAW_STATS=1 (a trial): the guest's indexed draws counted by kind of
+ * primitive, size of index and primitive restart (on, off), in the log every
+ * 10 s (host_hostcall_report()): what makes the driver rewrite indices on
+ * the processor (Mesa's u_vbuf, util_prim_restart_convert_to_direct()).
+ */
+static int ds_on = -1;
+static volatile u64 ds_count[16][3][2];
+static GLboolean (*ds_is_enabled)(GLenum);
+
+static void ds_draw(GLenum mode, GLenum type)
+{
+	int t = type == GL_UNSIGNED_BYTE ? 0 : type == GL_UNSIGNED_SHORT ? 1 : 2;
+	int r;
+
+	if (ds_on < 0)
+		ds_on = getenv("GX_GL_DRAW_STATS") != NULL;
+	if (!ds_on || mode >= 16)
+		return;
+	if (!ds_is_enabled)
+		ds_is_enabled = (GLboolean (*)(GLenum))gl_raw("glIsEnabled");
+	r = ds_is_enabled && ds_is_enabled(0x8D69 /* GL_PRIMITIVE_RESTART_FIXED_INDEX */);
+	__atomic_add_fetch(&ds_count[mode][t][r], 1, __ATOMIC_RELAXED);
+}
+
+static void ds_report(void)
+{
+	static u64 last[16][3][2];
+
+	if (ds_on <= 0)
+		return;
+	for (int m = 0; m < 16; m++)
+		for (int t = 0; t < 3; t++)
+			for (int r = 0; r < 2; r++)
+				if (ds_count[m][t][r] != last[m][t][r]) {
+					host_log("gx: gl: draws in 10 s, mode %d, %d-byte indices, restart %s: %lu\n", m,
+						 1 << t, r ? "on" : "off", (unsigned long)(ds_count[m][t][r] - last[m][t][r]));
+					last[m][t][r] = ds_count[m][t][r];
+				}
+}
+
 static void olw_draw_elements_instanced(GLenum mode, GLsizei count, GLenum type, const void *idx, GLsizei n)
 {
+	ds_draw(mode, type);
+	pr_before_draw(mode);
 	ol_before_draw();
 	ol_draw_elements_instanced(mode, count, type, idx, n);
 }
 
 static void olw_draw_elements(GLenum mode, GLsizei count, GLenum type, const void *idx)
 {
+	ds_draw(mode, type);
+	pr_before_draw(mode);
 	ol_before_draw();
 	ol_draw_elements(mode, count, type, idx);
+}
+
+static void olw_draw_range_elements(GLenum mode, GLuint lo, GLuint hi, GLsizei count, GLenum type, const void *idx)
+{
+	pr_before_draw(mode);
+	ol_before_draw();
+	ol_draw_range_elements(mode, lo, hi, count, type, idx);
 }
 
 static void olw_draw_arrays(GLenum mode, GLint first, GLsizei count)
@@ -4826,8 +5395,157 @@ static void olw_draw_arrays(GLenum mode, GLint first, GLsizei count)
 	ol_draw_arrays(mode, first, count);
 }
 
+#ifdef __SWITCH2__
+/* The driver's Vulkan, for the guest's libvulkan.so.1 (guest/vulkan.c): the
+ * loader's entry points under names of our own, the rest through them. */
+void (*vkGetInstanceProcAddr(void *instance, const char *name))(void);
+
+/*
+ * The guest's devices, made and ended one at a time and said in the log: the
+ * driver has one GPU for them all and for OpenGL, and a page that makes many
+ * in a row lost it, the browser's own picture with it. GX_VK_KEEP: they are
+ * not ended (a trial).
+ */
+static Mutex vk_lock;
+static int vk_alive;
+static int (*vk_create_device)(void *, const void *, const void *, void **);
+static void (*vk_destroy_device)(void *, const void *);
+static int (*vk_wait_idle)(void *);
+
+static int vkw_create_device(void *pdev, const void *info, const void *alloc, void **out)
+{
+	static u64 last;
+	static long gap = -1, most;
+	u64 since;
+	int r;
+
+	mutexLock(&vk_lock);
+	if (gap < 0) {
+		const char *g = getenv("GX_VK_GAP_MS"), *m = getenv("GX_VK_MOST");
+
+		gap = g ? atol(g) : 300;
+		most = m ? atol(m) : 6;
+	}
+	/* Too many at once: refused to the page, not the GPU lost to all. */
+	if (vk_alive >= most) {
+		host_log("gx: vulkan: a device refused, %d of them\n", vk_alive);
+		mutexUnlock(&vk_lock);
+		return -10;   /* VK_ERROR_TOO_MANY_OBJECTS */
+	}
+	/* Five made within a tenth of a second lost the GPU. */
+	since = last ? armTicksToNs(armGetSystemTick() - last) / 1000000 : 1000000;
+	if (since < (u64)gap)
+		svcSleepThread(((u64)gap - since) * 1000000);
+	r = vk_create_device(pdev, info, alloc, out);
+	last = armGetSystemTick();
+	if (!r)
+		vk_alive++;
+	host_log("gx: vulkan: device %p made: %d (%d of them)\n", r ? NULL : *out, r, vk_alive);
+	mutexUnlock(&vk_lock);
+	return r;
+}
+
+static void vkw_destroy_device(void *dev, const void *alloc)
+{
+	static int keep = -1;
+
+	if (!dev)
+		return;
+	mutexLock(&vk_lock);
+	if (keep < 0)
+		keep = getenv("GX_VK_KEEP") != NULL;
+	host_log("gx: vulkan: device %p %s: idle %d\n", dev, keep ? "kept" : "ends",
+		 vk_wait_idle ? vk_wait_idle(dev) : 1);
+	if (!keep) {
+		vk_destroy_device(dev, alloc);
+		vk_alive--;
+		host_log("gx: vulkan: device %p ended (%d left)\n", dev, vk_alive);
+	}
+	mutexUnlock(&vk_lock);
+}
+
+static void (*(*vk_device_proc)(void *, const char *))(void);
+
+static void (*vkw_get_device_proc(void *dev, const char *name))(void)
+{
+	void (*fn)(void) = vk_device_proc(dev, name);
+
+	if (fn && !strcmp(name, "vkDestroyDevice")) {
+		vk_destroy_device = (void *)fn;
+		vk_wait_idle = (void *)vk_device_proc(dev, "vkDeviceWaitIdle");
+		return (void (*)(void))vkw_destroy_device;
+	}
+	return fn;
+}
+
+static void (*vkw_get_instance_proc(void *instance, const char *name))(void)
+{
+	void (*fn)(void) = vkGetInstanceProcAddr(instance, name);
+
+	if (fn && !strcmp(name, "vkCreateDevice")) {
+		vk_create_device = (void *)fn;
+		return (void (*)(void))vkw_create_device;
+	}
+	if (fn && !strcmp(name, "vkDestroyDevice")) {
+		vk_destroy_device = (void *)fn;
+		return (void (*)(void))vkw_destroy_device;
+	}
+	return fn;
+}
+
+static void *vulkan_symbol(const char *name)
+{
+	static void *created;
+
+	if (!strcmp(name, "gxvkGetInstanceProcAddr"))
+		return (void *)vkw_get_instance_proc;
+	if (!created)
+		created = (void *)vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+	if (!created)
+		return NULL;
+	if (!strcmp(name, "gxvkGetDeviceProcAddr") || !strcmp(name, "gxvkEnumerateDeviceExtensionProperties")) {
+		/* Of an instance only: one is made for that, and kept. */
+		static void *instance;
+
+		if (!instance) {
+			struct {
+				int type;
+				const void *next;
+				unsigned flags;
+				const void *app;
+				unsigned layers;
+				const void *layer_names;
+				unsigned exts;
+				const void *ext_names;
+			} info = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */ };
+			int r = ((int (*)(const void *, const void *, void **))created)(&info, NULL, &instance);
+
+			host_log("gx: vulkan: an instance for the guest's library: %d\n", r);
+			if (r)
+				instance = NULL;
+		}
+		if (!instance)
+			return NULL;
+		if (!strcmp(name, "gxvkGetDeviceProcAddr")) {
+			vk_device_proc = (void *)vkGetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
+			return vk_device_proc ? (void *)vkw_get_device_proc : NULL;
+		}
+		return (void *)vkGetInstanceProcAddr(instance, name + 2 /* gx */);
+	}
+	return (void *)vkGetInstanceProcAddr(NULL, name + 2);
+}
+#endif
+
 static void *host_symbol_find(const char *name)
 {
+#ifdef __SWITCH2__
+	if (!strncmp(name, "gxvk", 4)) {
+		void *fn = vulkan_symbol(name);
+
+		host_log("gx: vulkan: %s %s\n", name, fn ? "found" : "NOT FOUND");
+		return fn;
+	}
+#endif
 	/* On by default for a browser other than Chromium (which draws through
 	 * ANGLE): GX_GL_DEPTH_AS_ASKED=1 leaves depth as asked. */
 	if (!getenv("GX_GL_DEPTH_AS_ASKED") && (getenv("GX_GL_OPAQUE_LESS") || !guest_is_chromium)) {
@@ -4844,6 +5562,8 @@ static void *host_symbol_find(const char *name)
 			  (void *)olw_draw_elements_instanced },
 			{ "glDrawElements", (void **)&ol_draw_elements, (void *)olw_draw_elements },
 			{ "glDrawArrays", (void **)&ol_draw_arrays, (void *)olw_draw_arrays },
+			{ "glIsEnabled", (void **)&ol_is_enabled, (void *)olw_is_enabled },
+			{ "glDrawRangeElements", (void **)&ol_draw_range_elements, (void *)olw_draw_range_elements },
 		};
 		static int said;
 
@@ -5101,6 +5821,14 @@ static void *host_symbol_find(const char *name)
 		return gx_audio_stream_drop;
 	if (!strcmp(name, "gx_audio_stream_close"))
 		return gx_audio_stream_close;
+	if (!strcmp(name, "gx_audio_capture_open"))
+		return gx_audio_capture_open;
+	if (!strcmp(name, "gx_audio_capture_avail"))
+		return gx_audio_capture_avail;
+	if (!strcmp(name, "gx_audio_capture_read"))
+		return gx_audio_capture_read;
+	if (!strcmp(name, "gx_audio_capture_close"))
+		return gx_audio_capture_close;
 	if (!strcmp(name, "gx_audio_open"))
 		return gx_audio_open;
 	if (!strcmp(name, "gx_audio_write"))
@@ -5190,6 +5918,91 @@ void *host_symbol(const char *name)
 		mutexUnlock(&handed_lock);
 	}
 	return fn;
+}
+
+/*
+ * GX_HOSTCALL_COUNT=1 (gx-extra.txt): the guest's calls of the host's
+ * functions (GL, EGL...) counted by function, and how far in gx_tp_tab
+ * gx_hostcall had to look for the thread; the busiest in the log every 10 s
+ * (host_hostcall_report()). gx_hostcall_tracing = 2.
+ */
+#define HC_SLOTS 4096
+static struct { void *fn; u64 n; } hc_tab[HC_SLOTS];
+static volatile u64 hc_calls, hc_depth, hc_main;
+
+void gx_hostcall_count(void *fn, u64 guest_tp)
+{
+	unsigned h = ((uintptr_t)fn >> 2) * 2654435761u % HC_SLOTS;
+
+	for (int k = 0; k < HC_SLOTS; k++, h = (h + 1) % HC_SLOTS) {
+		void *f = __atomic_load_n(&hc_tab[h].fn, __ATOMIC_RELAXED);
+
+		if (f == fn || (!f && __atomic_compare_exchange_n(&hc_tab[h].fn, &f, fn, 0, __ATOMIC_RELAXED,
+								  __ATOMIC_RELAXED)) || f == fn) {
+			__atomic_add_fetch(&hc_tab[h].n, 1, __ATOMIC_RELAXED);
+			break;
+		}
+	}
+	__atomic_add_fetch(&hc_calls, 1, __ATOMIC_RELAXED);
+	for (int i = 0; i < GX_MAX_THREADS; i++)
+		if (gx_tp_tab[i].guest_tp == guest_tp) {
+			__atomic_add_fetch(&hc_depth, i + 1, __ATOMIC_RELAXED);
+			return;
+		}
+	__atomic_add_fetch(&hc_main, 1, __ATOMIC_RELAXED);
+}
+
+void host_hostcall_report(void)
+{
+	static int on = -1;
+	static u64 last_calls, last_depth, last_main, last_n[HC_SLOTS];
+	int top[16], k = 0;
+
+	ds_report();
+	if (on < 0) {
+		on = getenv("GX_HOSTCALL_COUNT") != NULL;
+		if (on)
+			gx_hostcall_tracing = 2;
+	}
+	if (!on)
+		return;
+	{
+		u64 calls = hc_calls - last_calls, depth = hc_depth - last_depth, mains = hc_main - last_main;
+
+		host_log("gx: host calls in 10 s: %lu (%lu by main threads, the others found at %lu in gx_tp_tab on average)\n",
+			 (unsigned long)calls, (unsigned long)mains,
+			 (unsigned long)(calls > mains ? depth / (calls - mains) : 0));
+		last_calls = hc_calls;
+		last_depth = hc_depth;
+		last_main = hc_main;
+	}
+	for (int i = 0; i < 16; i++)
+		top[i] = -1;
+	for (int h = 0; h < HC_SLOTS; h++) {
+		u64 d = hc_tab[h].n - last_n[h];
+
+		if (!hc_tab[h].fn || !d)
+			continue;
+		for (int j = 0; j < 16; j++)
+			if (top[j] < 0 || d > hc_tab[top[j]].n - last_n[top[j]]) {
+				memmove(&top[j + 1], &top[j], (15 - j) * sizeof(int));
+				top[j] = h;
+				break;
+			}
+	}
+	for (int j = 0; j < 16 && top[j] >= 0; j++) {
+		const char *name = "?";
+
+		for (int i = 0; i < handed_count; i++)
+			if (handed[i].fn == hc_tab[top[j]].fn) {
+				name = handed[i].name;
+				break;
+			}
+		host_log("gx:   %-34s %lu\n", name, (unsigned long)(hc_tab[top[j]].n - last_n[top[j]]));
+		k++;
+	}
+	for (int h = 0; h < HC_SLOTS; h++)
+		last_n[h] = hc_tab[h].n;
 }
 
 void gx_hostcall_trace(void *fn)
@@ -5605,7 +6418,6 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 
 /* The guest's home: /root is the profile's image, and in it the downloads are
  * a folder of the card (hostfs_nx.c), seen and copied from it as they are. */
-#define SD_DIR "/switch/chromium-nx"
 static char old_profile_path[512];
 
 /* The profile, the first time: an empty filesystem cannot be made here, so
@@ -5665,7 +6477,7 @@ static void mount_extensions(void)
 {
 	static const char ext[] = "/gx-root/root/profile/Default/Extensions";
 	static const char old[] = "/gx-root/root/profile/Default/.gx-extensions-old";
-	const char *profile = old_profile_path;   /* sdmc:/switch/chromium-nx/profile.ext4 */
+	const char *profile = old_profile_path;   /* sdmc:/.../profile.ext4 */
 	char sd[sizeof(old_profile_path) + 16];
 	size_t n;
 	struct lkl_dir *dir;
@@ -5726,9 +6538,12 @@ static void mount_extensions(void)
  * preferences would not do: the browser's own come after them, and a new tab's
  * page then took a process of its own, which left a site's tab no room.
  */
+#define TV_USER_AGENT "Mozilla/5.0 (Nintendo Switch; WebApplet) AppleWebKit/609.4 (KHTML, like Gecko) " \
+	"NF/6.0.2.20.5 NintendoBrowser/5.1.0.22023 Dalvik/2.1.0 (Linux; U; Android 5.1.1; AEOBC Build/LVY48f)"
 static void firefox_user_js(void)
 {
 	static char want[32768], have[32768];
+	char path[128];
 	long n, m = -1;
 	int fd = lkl_sys_open("/gx-root/usr/lib/firefox-esr/gx-user.js", LKL_O_RDONLY, 0);
 
@@ -5738,19 +6553,319 @@ static void firefox_user_js(void)
 	lkl_sys_close(fd);
 	if (n <= 0 || n >= (long)sizeof(want))
 		return;
-	fd = lkl_sys_open("/gx-root/root/ffprofile/user.js", LKL_O_RDONLY, 0);
+#ifdef __SWITCH2__
+	{
+		/* WebGPU, through the console's Vulkan. */
+		static const char more[] =
+			"\nuser_pref(\"dom.webgpu.enabled\", true);\n"
+			"user_pref(\"dom.webgpu.allow-in-parent\", true);\n"
+			"user_pref(\"gfx.webgpu.ignore-blocklist\", true);\n"
+			/* As Firefox has it (a version had it off, and a value set
+			 * from here stays in the profile). */
+			"user_pref(\"browser.tabs.remote.useCrossOriginOpenerPolicy\", true);\n";
+
+		if (n + sizeof(more) < sizeof(want)) {
+			memcpy(want + n, more, sizeof(more) - 1);
+			n += sizeof(more) - 1;
+		}
+	}
+#endif
+	snprintf(path, sizeof(path), "/gx-root/root/ffprofile/user.js");
+	fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
 	if (fd >= 0) {
 		m = lkl_sys_read(fd, have, sizeof(have));
 		lkl_sys_close(fd);
 	}
+	{
+		/* The console's theme: Firefox's own windows and the pages'
+		 * prefers-color-scheme (there is no desktop to ask here). */
+		ColorSetId theme = ColorSetId_Light;
+		char line[80];
+		int len;
+
+		if (R_SUCCEEDED(setsysInitialize())) {
+			setsysGetColorSetId(&theme);
+			setsysExit();
+		}
+		len = snprintf(line, sizeof(line), "\nuser_pref(\"ui.systemUsesDarkTheme\", %d);\n",
+			       theme == ColorSetId_Dark);
+		if (n + len < (long)sizeof(want)) {
+			memcpy(want + n, line, len);
+			n += len;
+		}
+	}
 	if (m == n && !memcmp(want, have, n))
 		return;
-	fd = lkl_sys_open("/gx-root/root/ffprofile/user.js", LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
+	fd = lkl_sys_open(path, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
 	if (fd < 0)
 		return;
 	if (lkl_sys_write(fd, want, n) != n)
 		host_log("gx: could not write Firefox's user.js\n");
 	lkl_sys_close(fd);
+}
+
+/*
+ * Firefox's startup script (mozilla.cfg, in the image) and what follows, put
+ * together next to the profile and shown in the image's place.
+ */
+static void firefox_tv_page(void)
+{
+	static const char cfg[] = "/gx-root/usr/lib/firefox-esr/mozilla.cfg";
+	static const char ours[] = "/gx-root/root/.gx-mozilla.cfg";
+	static const char more[] =
+		"// gx: sites that want another browser than Firefox are told the one they want,\n"
+		"// in the tab that shows them and no other, until it leaves them. YouTube's TV\n"
+		"// page sends other browsers to the desktop site.\n"
+		"try {\n"
+		"  const Ci = Components.interfaces, Cc = Components.classes;\n"
+		"  const gxTV = \"Mozilla/5.0 (Nintendo Switch; WebApplet) AppleWebKit/609.4 (KHTML, like Gecko) NF/6.0.2.20.5 NintendoBrowser/5.1.0.22023 Dalvik/2.1.0 (Linux; U; Android 5.1.1; AEOBC Build/LVY48f)\";\n"
+		"  const gxRules = [\n"
+		"    [uri => /^(www\\.)?youtube\\.com$/.test(uri.host) && /^\\/tv(\\/|\\?|#|$)/.test(uri.pathQueryRef), gxTV],\n"
+		"  ];\n"
+		"  const gxOurs = ua => ua == gxTV;\n"
+		"  const gxObserver = {\n"
+		"    observe(subject) {\n"
+		"      try {\n"
+		"        const channel = subject.QueryInterface(Ci.nsIHttpChannel);\n"
+		"        const info = channel.loadInfo;\n"
+		"        if (info.externalContentPolicyType != Ci.nsIContentPolicy.TYPE_DOCUMENT)\n"
+		"          return;\n"
+		"        const bc = info.targetBrowsingContext || info.browsingContext;\n"
+		"        if (!bc)\n"
+		"          return;\n"
+		"        const rule = gxRules.find(r => r[0](channel.URI));\n"
+		"        if (rule) {\n"
+		"          channel.setRequestHeader(\"User-Agent\", rule[1], false);\n"
+		"          if (bc.customUserAgent != rule[1])\n"
+		"            bc.customUserAgent = rule[1];\n"
+		"        } else if (gxOurs(bc.customUserAgent)) {\n"
+		"          bc.customUserAgent = \"\";\n"
+		"          channel.setRequestHeader(\"User-Agent\", Cc[\"@mozilla.org/network/protocol;1?name=http\"]\n"
+		"            .getService(Ci.nsIHttpProtocolHandler).userAgent, false);\n"
+		"        }\n"
+		"      } catch (e) {\n"
+		"        dump(\"gx: user agent: \" + e + \"\\n\");\n"
+		"      }\n"
+		"    },\n"
+		"  };\n"
+		"  Services.obs.addObserver(gxObserver, \"http-on-modify-request\");\n"
+		"} catch (e) {\n"
+		"  dump(\"gx: mozilla.cfg: user agent: \" + e + \"\\n\");\n"
+		"}\n"
+		"// gx: Firefox's home and new tab want a process of their own (privilegedabout),\n"
+		"// which there is no room for: they are loaded by the main one, as\n"
+		"// about:preferences is. Only these two pages.\n"
+		"try {\n"
+		"  pref(\"browser.newtabpage.enabled\", true);\n"
+		"  pref(\"browser.startup.homepage\", \"about:home\");\n"
+		"  pref(\"browser.dom.window.dump.enabled\", true);\n"
+		"  const gxHome = {\n"
+		"    observe() {\n"
+		"      Services.obs.removeObserver(gxHome, \"final-ui-startup\");\n"
+		"      try {\n"
+		"        const M = Components.interfaces.nsIAboutModule;\n"
+		"        const about = Components.classes[\"@mozilla.org/network/protocol/about;1?what=newtab\"].getService(M).wrappedJSObject;\n"
+		"        about.getURIFlags = () => M.ALLOW_SCRIPT | M.ENABLE_INDEXED_DB | M.URI_SAFE_FOR_UNTRUSTED_CONTENT;\n"
+		"        ChromeUtils.unregisterWindowActor(\"AboutNewTab\");\n"
+		"        ChromeUtils.registerWindowActor(\"AboutNewTab\", {\n"
+		"          parent: { esModuleURI: \"resource:///actors/AboutNewTabParent.sys.mjs\" },\n"
+		"          child: {\n"
+		"            esModuleURI: \"resource:///actors/AboutNewTabChild.sys.mjs\",\n"
+		"            events: { DOMDocElementInserted: {}, DOMContentLoaded: { capture: true }, load: { capture: true },\n"
+		"                      unload: { capture: true }, pageshow: {}, visibilitychange: {} },\n"
+		"            observers: [\"intl:l10n-sources-changed\"],\n"
+		"          },\n"
+		"          includeParent: true,\n"
+		"          matches: [\"about:home*\", \"about:newtab*\"],\n"
+		"          remoteTypes: [\"parent\"],\n"
+		"        });\n"
+		"        // What these pages talk to (the search field among it): here too. The\n"
+		"        // same pages as before, in the main process instead of the other.\n"
+		"        const pages = [\"about:home*\", \"about:newtab*\", \"about:privatebrowsing*\"];\n"
+		"        for (const [name, event, options, matches] of [\n"
+		"          [\"ContentSearch\", \"ContentSearchClient\", { capture: true, wantUntrusted: true }, pages],\n"
+		"          [\"ASRouter\", \"DOMDocElementInserted\", {}, pages],\n"
+		"          [\"AboutPrivateBrowsing\", \"DOMDocElementInserted\", { capture: true }, [\"about:privatebrowsing*\"]],\n"
+		"        ]) {\n"
+		"          ChromeUtils.unregisterWindowActor(name);\n"
+		"          ChromeUtils.registerWindowActor(name, {\n"
+		"            parent: { esModuleURI: \"resource:///actors/\" + name + \"Parent.sys.mjs\" },\n"
+		"            child: { esModuleURI: \"resource:///actors/\" + name + \"Child.sys.mjs\", events: { [event]: options } },\n"
+		"            includeParent: true, matches, remoteTypes: [\"parent\"] });\n"
+		"        }\n"
+		"        // A private window's page, which took the only process there is for\n"
+		"        // pages: the sites then waited for one forever. Firefox's, with other flags.\n"
+		"        const contract = \"@mozilla.org/network/protocol/about;1?what=privatebrowsing\";\n"
+		"        const page = Components.classes[contract].getService(M);\n"
+		"        const mine = {\n"
+		"          QueryInterface: ChromeUtils.generateQI([\"nsIAboutModule\"]),\n"
+		"          newChannel: (uri, info) => page.newChannel(uri, info),\n"
+		"          getURIFlags: uri => page.getURIFlags(uri) &\n"
+		"            ~(M.URI_MUST_LOAD_IN_CHILD | M.URI_CAN_LOAD_IN_CHILD | M.URI_CAN_LOAD_IN_PRIVILEGEDABOUT_PROCESS),\n"
+		"          getChromeURI: uri => page.getChromeURI(uri),\n"
+		"        };\n"
+		"        Components.manager.QueryInterface(Components.interfaces.nsIComponentRegistrar).registerFactory(\n"
+		"          Services.uuid.generateUUID(), \"gx: private page\", contract,\n"
+		"          { createInstance: iid => mine.QueryInterface(iid), QueryInterface: ChromeUtils.generateQI([\"nsIFactory\"]) });\n"
+		"        // Its files, which the first page wants before Firefox says where they are.\n"
+		"        ChromeUtils.importESModule(\"resource:///modules/AboutNewTabResourceMapping.sys.mjs\").AboutNewTabResourceMapping.init();\n"
+		"        // A new tab is that page, unless an extension has one of its own.\n"
+		"        const { AboutNewTab } = ChromeUtils.importESModule(\"resource:///modules/AboutNewTab.sys.mjs\");\n"
+		"        let url = \"about:newtab\";\n"
+		"        Object.defineProperty(AboutNewTab, \"newTabURL\", {\n"
+		"          get: () => url, set: v => { if (v && v != \"about:blank\") url = v; }, configurable: true });\n"
+		"        // (Not changed: a private window's new tab is its own page.)\n"
+		"        Object.defineProperty(AboutNewTab, \"newTabURLOverridden\", { get: () => url != \"about:newtab\", configurable: true });\n"
+		"        dump(\"gx: the home page is the main process's\\n\");\n"
+		"      } catch (e) {\n"
+		"        dump(\"gx: home page: \" + e + \"\\n\");\n"
+		"      }\n"
+		"    },\n"
+		"  };\n"
+		"  Services.obs.addObserver(gxHome, \"final-ui-startup\");\n"
+		"} catch (e) {\n"
+		"  dump(\"gx: mozilla.cfg: home: \" + e + \"\\n\");\n"
+		"}\n"
+		"// gx: protected videos (EME), only with GX_EME=1 in the environment: Widevine is\n"
+		"// installed and starts, and does not answer (2 Dec). Firefox downloads it itself,\n"
+		"// from Google's own update service: its list for this platform has none, the\n"
+		"// service does (Linux, arm64). Nothing of it comes with gx, and it is not changed.\n"
+		"if (Services.env.get(\"GX_EME\") == \"1\") try {\n"
+		"  for (const [name, value] of Object.entries({\n"
+		"    \"media.eme.enabled\": true, \"media.gmp-provider.enabled\": true, \"media.gmp.insecure.allow\": true,\n"
+		"    \"media.gmp-widevinecdm.visible\": true, \"media.gmp-widevinecdm.enabled\": true, \"media.gmp-widevinecdm.autoupdate\": true,\n"
+		"    \"media.gmp-widevinecdm.chromium-guid\": \"oimompecagnajdejgnnjijobebaeigek\",\n"
+		"    \"media.gmp-widevinecdm.force-chromium-update\": true,\n"
+		"    \"media.gmp-manager.chromium-update-url\": \"https://update.googleapis.com/service/update2/crx?response=redirect&x=id%3D%GUID%%26uc&acceptformat=crx3&updaterversion=999\",\n"
+		"  }))\n"
+		"    pref(name, value);\n"
+		"  const gxEME = {\n"
+		"    observe() {\n"
+		"      Services.obs.removeObserver(gxEME, \"final-ui-startup\");\n"
+		"      try {\n"
+		"        const { GMPInstallManager, GMPAddon } = ChromeUtils.importESModule(\"resource://gre/modules/GMPInstallManager.sys.mjs\");\n"
+		"        const check = GMPInstallManager.prototype.checkForAddons;\n"
+		"        GMPInstallManager.prototype.checkForAddons = async function () {\n"
+		"          const result = await check.call(this);\n"
+		"          if (!result.addons.some(a => a.id == \"gmp-widevinecdm\")) {\n"
+		"            const addon = new GMPAddon({ id: \"gmp-widevinecdm\", URL: \"\", version: \"0\" });\n"
+		"            await this.adjustForChromiumUpdateService([addon]);\n"
+		"            dump(\"gx: Widevine: \" + addon.version + \" \" + addon.URL + \"\\n\");\n"
+		"            if (addon.forcedChromiumUpdate && addon.URL)\n"
+		"              result.addons.push(addon);\n"
+		"          }\n"
+		"          return result;\n"
+		"        };\n"
+		"      } catch (e) {\n"
+		"        dump(\"gx: EME: \" + e + \"\\n\");\n"
+		"      }\n"
+		"    },\n"
+		"  };\n"
+		"  Services.obs.addObserver(gxEME, \"final-ui-startup\");\n"
+		"} catch (e) {\n"
+		"  dump(\"gx: mozilla.cfg: EME: \" + e + \"\\n\");\n"
+		"}\n";
+	static char all[32768];
+	int fd = lkl_sys_open(cfg, LKL_O_RDONLY, 0);
+	long n, done = 0;
+
+	if (fd < 0)
+		return;
+	n = lkl_sys_read(fd, all, sizeof(all) - sizeof(more));
+	lkl_sys_close(fd);
+	if (n <= 0 || n >= (long)(sizeof(all) - sizeof(more)))
+		return;
+	memcpy(all + n, more, sizeof(more) - 1);
+	n += sizeof(more) - 1;
+	fd = lkl_sys_open(ours, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
+	if (fd >= 0) {
+		done = lkl_sys_write(fd, all, n);
+		lkl_sys_close(fd);
+	}
+	if (done != n || lkl_sys_mount((char *)ours, (char *)cfg, NULL, 4096 /* MS_BIND */, NULL))
+		host_log("gx: Firefox's startup script could not be completed: no TV page\n");
+}
+
+/*
+ * The profile's image grows to the size the launcher's settings ask for (-S,
+ * "Profile size"), if the card has room for it and 1 GB more: made 256 MB, it
+ * was full (a site keeping its game's data, Half-Life 2, and Firefox's
+ * "running out of disk space"). The file is made longer before the kernel
+ * sees the disk, and the file system takes the new blocks once mounted
+ * (EXT4_IOC_RESIZE_FS, the profile in use). It never shrinks. At most 4000
+ * MB: a file of a card formatted FAT32 can be no larger.
+ * GX_PROFILE_MB=<MB> in the environment: that instead.
+ */
+#define PROFILE_MAX_MB 4000
+static int profile_size_mb;   /* -S; 0: as it is */
+static int profile_grown;
+
+static uint64_t profile_wanted(void)
+{
+	const char *e = getenv("GX_PROFILE_MB");
+	int mb = e ? atoi(e) : profile_size_mb;
+
+	if (mb > PROFILE_MAX_MB)
+		mb = PROFILE_MAX_MB;
+	return mb > 0 ? (uint64_t)mb << 20 : 0;
+}
+
+static void profile_grow_file(struct image *image)
+{
+	uint64_t want = profile_wanted(), have, free_space = 0;
+	u64 t0 = armGetSystemTick();
+	FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+
+	if (!want || fseeko(image->file, 0, SEEK_END))
+		return;
+	have = ftello(image->file);
+	if (have >= want)
+		return;
+	if (!sd || R_FAILED(fsFsGetFreeSpace(sd, "/", (s64 *)&free_space)) ||
+	    free_space < want - have + (1ULL << 30)) {
+		host_log("gx: the profile stays at %lu MB: %lu MB free on the card%s",
+			 (unsigned long)(have >> 20), (unsigned long)(free_space >> 20), "\n");
+		return;
+	}
+	fflush(image->file);
+	if (ftruncate(fileno(image->file), want)) {
+		host_log("gx: the profile could not grow to %lu MB (%d)%s", (unsigned long)(want >> 20), errno, "\n");
+		ftruncate(fileno(image->file), have);
+		return;
+	}
+	profile_grown = 1;
+	host_log("gx: the profile's image grows from %lu to %lu MB (%lu ms)%s", (unsigned long)(have >> 20),
+		 (unsigned long)(want >> 20), (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000), "\n");
+}
+
+/* Its file system takes what the file has become, if it has not yet (a file
+ * grown at a start before, the program ended before this). */
+static void profile_grow_fs(void)
+{
+	struct lkl_statfs st;
+	unsigned long long capacity = 0;
+	uint64_t blocks;
+	int fd, err;
+
+	if (lkl_sys_statfs("/gx-root/root", &st) || !st.f_bsize || image_capacity(profile_disk, &capacity))
+		return;
+	blocks = capacity / st.f_bsize;
+	/* Not what is left once the file system's own are taken: f_blocks is
+	 * its size less its metadata. Small differences are that. */
+	if (blocks <= (uint64_t)st.f_blocks + blocks / 16)
+		return;
+	fd = lkl_sys_open("/gx-root/root", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (fd < 0)
+		return;
+	err = lkl_sys_ioctl(fd, 0x40086610 /* EXT4_IOC_RESIZE_FS */, (long)&blocks);
+	lkl_sys_close(fd);
+	if (!err)
+		lkl_sys_statfs("/gx-root/root", &st);
+	host_log("gx: the profile's file system %s: %lu MB, %lu MB free%s", err ? "did not grow" : "grew",
+		 (unsigned long)((uint64_t)st.f_blocks * st.f_bsize >> 20),
+		 (unsigned long)((uint64_t)st.f_bavail * st.f_bsize >> 20), "\n");
+	if (err)
+		host_log("gx: (error %d)%s", err, "\n");
 }
 
 static void mount_home(int disk)
@@ -5777,24 +6892,28 @@ static void mount_home(int disk)
 			host_log("gx: what is to last is kept in %s\n", old_profile_path);
 	}
 	profile_mounted = !err;
+	if (profile_mounted)
+		profile_grow_fs();
 	if (err && lkl_sys_mount("tmpfs", "/gx-root/root", "tmpfs", 0, "size=32m,mode=0755"))
 		host_log("gx: no /root in memory either\n");
 
 	/* Firefox's profile: it does not start without its folder, and a
 	 * profile just made (browsing data cleared) has none. */
 	lkl_sys_mkdir("/gx-root/root/ffprofile", 0700);
-	if (profile_mounted)
+	if (profile_mounted) {
 		firefox_user_js();
+		firefox_tv_page();
+	}
 
 	/* The downloads: a folder of the card (hostfs_nx.c), over the image. */
-	hostfs_nx_mkdirs(SD_DIR "/Downloads");
+	hostfs_nx_mkdirs(gx_sd_path("Downloads"));
 	lkl_sys_mkdir("/gx-root/root/Downloads", 0755);
 	err = lkl_sys_mount("none", "/gx-root/root/Downloads", "hostfs", 0,
-			    (void *)(SD_DIR "/Downloads" + 1));
+			    (void *)(gx_sd_path("Downloads") + 1));
 	if (err)
 		host_log("gx: cannot mount the downloads folder (%d)\n", err);
 	else
-		host_log("gx: downloads go to sdmc:" SD_DIR "/Downloads\n");
+		host_log("gx: downloads go to %s\n", gx_app_path("Downloads"));
 
 	if (profile_mounted)
 		mount_extensions();
@@ -6207,10 +7326,10 @@ static void populate_root(void)
 	 * disk), and the browser downloads and unpacks there the extensions it
 	 * installs, 150 MB for Bitwarden ("System is deadlocked on memory", at
 	 * every start since it tries again); the profile has no room either. */
-	hostfs_nx_remove_tree(SD_DIR "/tmp");
-	hostfs_nx_mkdirs(SD_DIR "/tmp");
+	hostfs_nx_remove_tree(gx_sd_path("tmp"));
+	hostfs_nx_mkdirs(gx_sd_path("tmp"));
 	if (tmp_in_memory ||
-	    lkl_sys_mount("none", "/tmp", "hostfs", 0, (void *)(SD_DIR "/tmp" + 1))) {
+	    lkl_sys_mount("none", "/tmp", "hostfs", 0, (void *)(gx_sd_path("tmp") + 1))) {
 		host_log("gx: /tmp is not on the card: in memory\n");
 		lkl_sys_mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
 	}
@@ -6224,6 +7343,24 @@ static void populate_root(void)
 	if (multi_process_lib &&
 	    write_guest_file("/run/libgxproc.so", (const char *)multi_process_lib, multi_process_lib_len))
 		host_log("gx: /run/libgxproc.so could not be written\n");
+#ifdef __SWITCH2__
+	if (!guest_is_chromium) {
+		extern const unsigned char gx_libvulkan[];
+		extern const unsigned int gx_libvulkan_len;
+
+		/* WebGPU's Vulkan: a folder of its own, in LD_LIBRARY_PATH
+		 * (launcher/main.c). Not the downloads' folder, where a file
+		 * from a page could take a library's place. */
+		lkl_sys_mkdir("/run/gx", 0755);
+		if (write_guest_file("/run/gx/libvulkan.so.1", (const char *)gx_libvulkan, gx_libvulkan_len))
+			host_log("gx: no libvulkan.so.1: no WebGPU\n");
+		extern const unsigned char gx_librt[];
+		extern const unsigned int gx_librt_len;
+
+		if (write_guest_file("/run/gx/librt.so.1", (const char *)gx_librt, gx_librt_len))
+			host_log("gx: no librt.so.1: no media modules\n");
+	}
+#endif
 }
 
 /* ---------- files out of the guest ---------- */
@@ -6468,6 +7605,7 @@ static int wayland;   /* -w: the program wants a Wayland display (wl.c) */
 static int tv_mode;
 static int start_full_screen;   /* -F */
 static int stay_720p;           /* -l */
+static int tv_4k;               /* -4: 3840 x 2160 on a TV */
 
 /* 1920 x 1080 in the dock, 1280 x 720 out of it (wl.h); said to wl.c when
  * it changes. On the Switch 2, whose own screen is 1920 x 1080, that in both:
@@ -6486,7 +7624,8 @@ static void tv_screen(void)
 {
 	static int was = -1;
 	int docked = appletGetOperationMode() == AppletOperationMode_Console;
-	int width = docked ? 1920 : HANDHELD_WIDTH, height = docked ? 1080 : HANDHELD_HEIGHT;
+	int width = docked ? (tv_4k ? 3840 : 1920) : HANDHELD_WIDTH;
+	int height = docked ? (tv_4k ? 2160 : 1080) : HANDHELD_HEIGHT;
 
 	if (docked == was)
 		return;
@@ -6496,8 +7635,6 @@ static void tv_screen(void)
 	wl_set_screen(width, height);
 	host_log("gx: %s: %d x %d\n", docked ? "on a TV" : "handheld", width, height);
 }
-#define TV_USER_AGENT "Mozilla/5.0 (Nintendo Switch; WebApplet) AppleWebKit/609.4 (KHTML, like Gecko) " \
-	"NF/6.0.2.20.5 NintendoBrowser/5.1.0.22023 Dalvik/2.1.0 (Linux; U; Android 5.1.1; AEOBC Build/LVY48f)"
 
 int host_ask_text(char *text, size_t room)
 {
@@ -6694,7 +7831,7 @@ static void game_input(PadState *pad)
 		float a = fabsf(v[i]);
 
 		a = a < 0.12f ? 0 : (a - 0.12f) / 0.88f;
-		v[i] = copysignf(a * a * 1000.0f * seconds, v[i]);
+		v[i] = copysignf(a * a * 10.0f * overlay_settings()->stick_speed * seconds, v[i]);
 	}
 	carry_x += v[0];
 	carry_y += v[1];
@@ -6912,11 +8049,96 @@ static int gamepad_plus(PadState *pad, u64 down)
 	return 0;
 }
 
+/*
+ * -F: the window goes full screen by itself, as the + menu does it, once it is
+ * there. 1 when F11 is to be pressed. A key pressed before the window's own
+ * shortcuts are loaded is lost: again, every 6 s until it is full screen. (Two
+ * of them taken one after the other undo each other: it is looked at for a
+ * while longer when there were several.)
+ */
+static int full_screen_at_start(void)
+{
+	static u64 seen, pressed, full;
+	static int presses;
+	u64 now = host_now_ns();
+
+	if (!start_full_screen || guest_is_chromium)
+		return 0;
+	if (!seen) {
+		if (wl_has_window())
+			seen = now;
+		return 0;
+	}
+	if (wl_full_screen()) {
+		if (!full)
+			full = now;
+		if (presses < 2 || now - full > 8000000000ULL)
+			start_full_screen = 0;
+		return 0;
+	}
+	full = 0;
+	if (now - seen < 4000000000ULL || (pressed && now - pressed < 6000000000ULL))
+		return 0;
+	if (presses >= 8) {
+		start_full_screen = 0;
+		return 0;
+	}
+	pressed = now;
+	presses++;
+	host_log("gx: full screen asked for (%d)\n", presses);
+	return 1;
+}
+
+/* The overlay's settings changed (overlay.c): what is not read where it is
+ * used, the keyboard's layout, is said to wl.c. Also once at the start. */
+static void settings_taken_up(void)
+{
+	static int layout = -1;
+
+	if (layout != overlay_settings()->layout && queue_count < QUEUED) {
+		layout = overlay_settings()->layout;
+		push(CDP_KEYMAP, layout, 0);
+		snprintf(queued[(queue_head + queue_count - 1) % QUEUED].text, sizeof(queued[0].text), "%s",
+			 overlay_layout_code(layout));
+	}
+}
+
+/* What the Settings page says of the console: its memory. */
+static void settings_info(void)
+{
+	u64 total = 0, used = 0;
+	char line[160];
+
+	svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+	svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+	snprintf(line, sizeof(line), "Memory: %lu MB free of %lu MB", (unsigned long)((total - used) >> 20),
+		 (unsigned long)(total >> 20));
+	overlay_info(line);
+}
+
 /* What was chosen in the overlay; it closes. */
 static int overlay_chose(int what, struct cdp_input *in)
 {
 	if (what == OVERLAY_NONE)
 		return 0;
+	/* From the Settings page, which stays open. */
+	if (what == OVERLAY_SETTINGS) {
+		settings_taken_up();
+		return 0;
+	}
+	if (what == OVERLAY_ZOOM_IN || what == OVERLAY_ZOOM_OUT) {
+		/* Control and a notch of the wheel: Firefox's zoom, whatever
+		 * the keyboard's layout. */
+		push(CDP_KEY_DOWN, 29, 0);
+		push(CDP_SCROLL, 0, what == OVERLAY_ZOOM_IN ? -53 : 53);
+		push(CDP_KEY_UP, 29, 0);
+		return 0;
+	}
+	if (what == OVERLAY_ZOOM_RESET) {
+		in->type = CDP_CONTROL_KEY;
+		in->x = 11;   /* 0 */
+		return 1;
+	}
 	overlay_close();
 	switch (what) {
 	case OVERLAY_FULL_SCREEN:
@@ -7037,20 +8259,32 @@ static int joycon_mouse(PadState *pad, u64 now)
 	if (moved || joycon.wheel_delta_y || joycon.buttons_cur != joycon_held)
 		joycon_last = now;
 	if (moved) {
+		/* The overlay's Joy-Con mouse speed. */
+		static float carry_x, carry_y;
+		float k = overlay_settings()->joycon_speed / 100.0f;
+
 		cursor_shown = 1;
 		cursor_moved = now;
-		push(CDP_MOTION, joycon.delta_x, joycon.delta_y);
+		carry_x += joycon.delta_x * k;
+		carry_y += joycon.delta_y * k;
+		if ((int)carry_x || (int)carry_y) {
+			push(CDP_MOTION, (int)carry_x, (int)carry_y);
+			carry_x -= (int)carry_x;
+			carry_y -= (int)carry_y;
+		}
 	}
 	if (joycon.wheel_delta_y) {
-		/* A step of the stick is a notch of a wheel (53 pixels, as
-		 * keys.h's wheel); the system may count in 120ths of one. */
-		int w = joycon.wheel_delta_y, notches = abs(w) >= 120 ? w / 120 : w;
-		static int wheel_said;
+		/* The stick, each update: 1 just pushed to 9 or so all the way.
+		 * As a wheel's notches (53 pixels each), a touch of it went down
+		 * a page. As the right stick scrolls (browser_sticks()): from a
+		 * fifth of Wayland's unit a step to 3, the further the faster. */
+		int w = joycon.wheel_delta_y;
+		float a = abs(w) > 10 ? 1 : abs(w) / 10.0f;
+		int fine = (int)((0.2f + 2.8f * a * a) * 256 * overlay_settings()->scroll_speed / 100);
 
-		if (wheel_said < 4 && ++wheel_said)
-			host_log("gx: Joy-Con mouse: wheel %d\n", w);
-		if (notches)
-			push(CDP_SCROLL, 0, -notches * 53);
+		if (overlay_settings()->reverse_scroll)
+			fine = -fine;
+		push(CDP_SCROLL_FINE, 0, w > 0 ? -fine : fine);
 	}
 	for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
 		if ((joycon.buttons_cur ^ joycon_held) & buttons[i].bit) {
@@ -7062,6 +8296,88 @@ static int joycon_mouse(PadState *pad, u64 now)
 	return 1;
 }
 #endif
+
+/*
+ * A USB mouse (the system's HID mouse): it moves the pointer, its buttons
+ * click and its wheel scrolls, in every mode of the + menu. Its position is
+ * the system's, on a screen of 1280 x 720 as the window's units are; its
+ * moves are taken, as the Joy-Con's.
+ */
+static void usb_mouse(u64 now)
+{
+	static int ready, said;
+	static u64 seen;
+	static u32 held;
+	static float carry_x, carry_y;
+	static const struct { u32 bit; int code; } buttons[] = {
+		{ HidMouseButton_Left, 0x110 }, { HidMouseButton_Right, 0x111 }, { HidMouseButton_Middle, 0x112 },
+		{ HidMouseButton_Back, 0x113 }, { HidMouseButton_Forward, 0x114 },   /* BTN_SIDE, BTN_EXTRA: back, forward */
+	};
+	HidMouseState states[17];
+	size_t count;
+	int wheel_x = 0, wheel_y = 0, dx = 0, dy = 0;
+	u32 now_buttons;
+
+	if (!ready) {
+		hidInitializeMouse();
+		ready = 1;
+	}
+	/* Every sample since the last look (the newest first): a notch of the
+	 * wheel is in one only, and the pad is looked at less often. */
+	count = hidGetMouseStates(states, 17);
+	if (!count || !(states[0].attributes & HidMouseAttribute_IsConnected) || states[0].sampling_number == seen)
+		return;
+	for (size_t i = 0; i < count && states[i].sampling_number > seen; i++) {
+		dx += states[i].delta_x;
+		dy += states[i].delta_y;
+		wheel_x += states[i].wheel_delta_x;
+		wheel_y += states[i].wheel_delta_y;
+	}
+	seen = states[0].sampling_number;
+	now_buttons = states[0].buttons;
+	if (!said && ++said)
+		host_log("gx: a USB mouse\n");
+	if (dx || dy) {
+		/* The overlay's USB mouse speed. */
+		float k = overlay_settings()->mouse_speed / 100.0f;
+
+		cursor_shown = 1;
+		cursor_moved = now;
+		carry_x += dx * k;
+		carry_y += dy * k;
+		if ((int)carry_x || (int)carry_y) {
+			push(CDP_MOTION, (int)carry_x, (int)carry_y);
+			carry_x -= (int)carry_x;
+			carry_y -= (int)carry_y;
+		}
+	}
+	if (wheel_x || wheel_y) {
+		static int told;
+
+		if (told < 12 && ++told)
+			host_log("gx: USB mouse wheel: x %d, y %d\n", wheel_x, wheel_y);
+	}
+	/* A notch: 120ths of one, or one. A wheel is the wheel: not reversed.
+	 * The HID service's WheelDeltaX is the wheel that turns up and down
+	 * (as SDL reads it); WheelDeltaY, a wheel's tilt to the sides. */
+	if (wheel_x) {
+		int notches = abs(wheel_x) >= 120 ? wheel_x / 120 : wheel_x;
+
+		push(CDP_SCROLL, 0, -notches * 53);
+	}
+	if (wheel_y) {
+		int notches = abs(wheel_y) >= 120 ? wheel_y / 120 : wheel_y;
+
+		push(CDP_SCROLL, notches * 53, 0);
+	}
+	for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
+		if ((now_buttons ^ held) & buttons[i].bit) {
+			cursor_shown = 1;
+			cursor_moved = now;
+			push(CDP_BUTTON, buttons[i].code, !!(now_buttons & buttons[i].bit));
+		}
+	held = now_buttons;
+}
 
 static void browser_sticks(PadState *pad, u64 now)
 {
@@ -7090,8 +8406,9 @@ static void browser_sticks(PadState *pad, u64 now)
 
 		a = a < 0.15f ? 0 : (a - 0.15f) / 0.85f;
 		moving |= a > 0;
-		/* Up to 900 pixels a second, slowly near the middle. */
-		v[i] = copysignf(a * a * 900.0f * seconds, v[i]);
+		/* Up to 900 pixels a second, slowly near the middle (and the
+		 * overlay's Stick pointer speed). */
+		v[i] = copysignf(a * a * 9.0f * overlay_settings()->stick_speed * seconds, v[i]);
 	}
 	if (moving) {
 		cursor_shown = 1;
@@ -7113,9 +8430,14 @@ static void browser_sticks(PadState *pad, u64 now)
 	    (abs(r.x) > 6000 || abs(r.y) > 6000)) {
 		float sx = abs(r.x) > 6000 ? (abs(r.x) - 6000) / 26767.0f : 0;
 		float sy = abs(r.y) > 6000 ? (abs(r.y) - 6000) / 26767.0f : 0;
-		int fx = abs(r.x) > 6000 ? (int)((0.2f + 3.0f * sx * sx) * 256) : 0;
-		int fy = abs(r.y) > 6000 ? (int)((0.2f + 3.0f * sy * sy) * 256) : 0;
+		int speed = overlay_settings()->scroll_speed;
+		int fx = abs(r.x) > 6000 ? (int)((0.2f + 3.0f * sx * sx) * 256 * speed / 100) : 0;
+		int fy = abs(r.y) > 6000 ? (int)((0.2f + 3.0f * sy * sy) * 256 * speed / 100) : 0;
 
+		if (overlay_settings()->reverse_scroll) {
+			fx = -fx;
+			fy = -fy;
+		}
 		last_scroll = now;
 		push(CDP_SCROLL_FINE, r.x > 0 ? fx : -fx, r.y > 0 ? -fy : fy);
 	}
@@ -7145,7 +8467,8 @@ static void pointer_painter(void *arg)
 {
 	u64 shown = 0, report = 0, ours = 0;
 	int failures = 0;
-	unsigned pictures = 0, popups_shown = 0;
+	unsigned pictures = 0, popups_shown = 0, badge_shown = 0;
+	int open_shown = 0;
 
 	(void)arg;
 	for (;;) {
@@ -7153,6 +8476,14 @@ static void pointer_painter(void *arg)
 		u64 moved = cursor_moved;
 		int open = overlay_is_open();
 		unsigned popups = wl_popup_version;   /* a menu's picture (wl.c) */
+		/* The microphone's badge put up or taken down, and the overlay
+		 * just closed: once more, else what was over the page stays
+		 * until the page draws (a page doing nothing, a long while). */
+		unsigned badge = 0;
+		int bx, by, bw, bh;
+
+		if (!overlay_badge(&bx, &by, &bw, &bh, &badge))
+			badge = ~0u;
 
 		if (now_ns - report > 10000000000ULL) {
 			if (pictures)
@@ -7161,12 +8492,14 @@ static void pointer_painter(void *arg)
 			report = now_ns;
 		}
 		svcSleepThread(POINTER_TICK_NS);
-		if ((moved == shown && !open && popups == popups_shown) || now_ns - gl_last_ns < POINTER_LATE_NS ||
-		    now_ns - ours < POINTER_LATE_NS)
+		if ((moved == shown && !open && !open_shown && popups == popups_shown && badge == badge_shown) ||
+		    now_ns - gl_last_ns < POINTER_LATE_NS || now_ns - ours < POINTER_LATE_NS)
 			continue;
 		if (glwin_repaint()) {
 			shown = moved;
 			popups_shown = popups;
+			open_shown = open;
+			badge_shown = badge;
 			ours = host_now_ns();
 			failures = 0;
 			pictures++;
@@ -7196,6 +8529,7 @@ static void pointer_painter_start(void)
 	}
 	svcSetThreadCoreMask(thread.handle, -3, cores);
 	know_thread(thread.handle, "pointer");
+	keep_thread(&thread);
 	threadStart(&thread);
 }
 #endif
@@ -7351,6 +8685,11 @@ static int poll_input(struct cdp_input *in)
 			return 0;
 	}
 
+	if (wayland && !overlay_is_open() && full_screen_at_start()) {
+		in->type = CDP_KEY;
+		in->x = 87;   /* F11 */
+		return 1;
+	}
 	if (wayland && !overlay_is_open())
 		keyboard_poll();
 	padUpdate(&pad);
@@ -7361,12 +8700,17 @@ static int poll_input(struct cdp_input *in)
 	    (overlay_mode() == OVERLAY_CONTROLLER ? gamepad_plus(&pad, down) :!!(down & HidNpadButton_Plus))) {
 		game_release();
 		gamepad_input(&pad, 1);
+		settings_info();
 		overlay_open(wl_full_screen());
 		return 0;
 	}
 	if (wayland && overlay_is_open()) {
 		overlay_full_screen(wl_full_screen());
 		return overlay_chose(overlay_pad(down), in);
+	}
+	if (wayland) {
+		settings_taken_up();   /* once: the layout of the settings */
+		usb_mouse(now);
 	}
 #ifdef __SWITCH2__
 	/* A Joy-Con slid as a mouse: its triggers are its buttons. */
@@ -7429,7 +8773,7 @@ static int poll_input(struct cdp_input *in)
 		in->type = CDP_ACTIVATE;
 	} else if (wayland && (down & HidNpadButton_Y)) {
 		/* The keyboard, on the address of the window (none in TV mode). */
-		if (!tv_mode)
+		if (!tv_mode || !guest_is_chromium)
 			in->type = CDP_KEYBOARD;
 	} else if (wayland && (down & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left |
 				       HidNpadButton_Right))) {
@@ -7469,7 +8813,7 @@ static int poll_input(struct cdp_input *in)
 }
 
 /*
- * -xi: a script of what a user does, sdmc:/switch/chromium-nx/gx-input.txt,
+ * -xi: a script of what a user does, gx-input.txt next to the program,
  * one action a line, at its time in milliseconds after the first look:
  *   <ms> tap <x> <y> | drag <x1> <y1> <x2> <y2> | text <words> | key <n>
  *   <ms> pinch <x> <y> <from> <to>   (two fingers, from and to apart)
@@ -7492,7 +8836,7 @@ static int input_script(struct cdp_input *in)
 	if (done || !input_script_on)
 		return 0;
 	if (!script) {
-		script = fopen(GX_DIR "/gx-input.txt", "r");
+		script = fopen(gx_app_path("gx-input.txt"), "r");
 		if (!script) {
 			done = 1;
 			return 0;
@@ -7558,7 +8902,20 @@ static int input_script(struct cdp_input *in)
 	return 1;
 }
 
+static int input_next(struct cdp_input *in);
+
+/* When the user last did something (the pad, a finger, a key, the mouse):
+ * the processor is boosted while they do (boost_tick(), last_input_ns). */
 int host_input(struct cdp_input *in)
+{
+	int got = input_next(in);
+
+	if (got && in->type != CDP_KEYMAP)
+		last_input_ns = host_now_ns();
+	return got;
+}
+
+static int input_next(struct cdp_input *in)
 {
 	host_tick();
 	if (!queue_count && input_script(in))
@@ -7591,7 +8948,7 @@ static void export_file(void)
 		host_log("gx: the guest left no %s\n", export_path);
 		return;
 	}
-	snprintf(host, sizeof(host), GX_DIR "%s", name);
+	snprintf(host, sizeof(host), "%s%s", gx_app_dir(), name);
 	out = fopen(host, "wb");
 	while (out && (n = lkl_sys_read(in, buf, sizeof(buf))) > 0)
 		fwrite(buf, 1, n, out);
@@ -7705,7 +9062,7 @@ static int guest_argc;
 
 static void read_commands(void)
 {
-	FILE *f = fopen(GX_DIR "/launch.txt", "r");
+	FILE *f = fopen(gx_app_path("launch.txt"), "r");
 	char line[4096];
 
 	/* What the launcher (gx/launcher) chose, once: it then loaded us in its
@@ -7717,11 +9074,26 @@ static void read_commands(void)
 				strcpy(commands[command_count++], line);
 		}
 		fclose(f);
-		remove(GX_DIR "/launch.txt");
+		remove(gx_app_path("launch.txt"));
+		/* gx-extra.txt, for trials: its words before the launcher's
+		 * (-p to profile, GX_ words...), kept from one start to the next. */
+		f = command_count ? fopen(gx_app_path("gx-extra.txt"), "r") : NULL;
+		if (f) {
+			char extra[512];
+
+			if (fgets(extra, sizeof(extra), f)) {
+				extra[strcspn(extra, "\r\n")] = 0;
+				if (extra[0] && strlen(extra) + strlen(commands[0]) + 2 < sizeof(line)) {
+					snprintf(line, sizeof(line), "%s %s", extra, commands[0]);
+					strcpy(commands[0], line);
+				}
+			}
+			fclose(f);
+		}
 		if (command_count)
 			return;
 	}
-	f = fopen(GX_DIR "/programs.txt", "r");
+	f = fopen(gx_app_path("programs.txt"), "r");
 
 	while (f && command_count < MAX_COMMANDS && fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = 0;
@@ -7746,8 +9118,8 @@ static void say_crashed(void)
 			ran_out ? "Firefox NX ran out of memory and has to close."
 				: "Firefox NX stopped working and has to close.",
 			ran_out ? "The page needed more memory than Firefox NX has.\n\n"
-				  "The log is sdmc:/switch/chromium-nx/chromium-nx.log."
-				: "The log is sdmc:/switch/chromium-nx/chromium-nx.log.")))
+				  "The log is " GX_LOG ", next to the program."
+				: "The log is " GX_LOG ", next to the program.")))
 		return;
 	errorApplicationShow(&c);
 }
@@ -7988,6 +9360,97 @@ static int extra_envc;
 /* Whether the guest program is Chromium (main()), for run(). */
 static int guest_is_chromium = 1;
 
+#if defined(__SWITCH2__) && defined(GX_PROBE_MIC)
+/* A trial: which of the services for sound the game's process may open, and
+ * the microphones audin:u knows (Firefox has none: guest/asound.c only plays).
+ * Mario Kart World's NPDM lists aud:u and chat:u, not audin:u nor audout:u. */
+static void probe_sound_services(void)
+{
+	/* Only names the Switch 2 has: sm waits for one it does not have
+	 * (audrec:u), and gx stopped there. audin:u, audout:u and audren:u
+	 * open through Mario Kart World. */
+	static const char *names[] = { "audin:u" };
+
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Service srv;
+		Result rc = smGetService(&srv, names[i]);
+
+		host_log("gx: sound service %s: %s (%#x)\n", names[i], R_SUCCEEDED(rc) ? "opened" : "refused", rc);
+		if (R_SUCCEEDED(rc))
+			serviceClose(&srv);
+	}
+	{
+		Result rc = audinInitialize();
+
+		host_log("gx: audin: %#x\n", rc);
+		if (R_SUCCEEDED(rc)) {
+			static char devs[8][0x100];
+			u32 count = 0;
+
+			rc = audinListAudioIns(&devs[0][0], 8, &count);
+			host_log("gx: audin: %u microphone(s) (%#x)\n", count, rc);
+			for (u32 i = 0; i < count && i < 8; i++)
+				host_log("gx: audin:   \"%.255s\"\n", devs[i]);
+			/* Five seconds of the default microphone: only how loud it is,
+			 * every half second (the sound itself is not kept). */
+			rc = count ? audinStartAudioIn() : 1;
+			host_log("gx: audin: start %#x, %u Hz, %u channel(s), format %d\n", rc, audinGetSampleRate(),
+				 audinGetChannelCount(), (int)audinGetPcmFormat());
+			if (R_SUCCEEDED(rc)) {
+				static s16 pcm[2][0x5000 / 2] __attribute__((aligned(0x1000)));
+				static AudioInBuffer buf[2];
+				u64 sum = 0, n = 0;
+				int peak = 0, got = 0, lost = 0;
+
+				for (int b = 0; b < 2; b++) {
+					buf[b].buffer = pcm[b];
+					buf[b].buffer_size = sizeof(pcm[b]);
+					buf[b].data_size = 19200;   /* 100 ms of 48 kHz, two channels of 16 bits */
+					buf[b].data_offset = 0;
+					audinAppendAudioInBuffer(&buf[b]);
+				}
+				for (int i = 0; i < 50;) {
+					AudioInBuffer *done = NULL;
+					u32 released = 0;
+
+					if (R_FAILED(audinWaitCaptureFinish(&done, &released, 500000000ULL)) || !done) {
+						if (++lost > 4) {
+							host_log("gx: audin: nothing captured\n");
+							break;
+						}
+						continue;
+					}
+					for (u32 k = 0; k < done->data_size / 2; k++) {
+						int v = ((s16 *)done->buffer)[k];
+
+						v = v < 0 ? -v : v;
+						if (v > peak)
+							peak = v;
+						sum += (u64)v * v;
+						n++;
+					}
+					got++;
+					audinAppendAudioInBuffer(done);
+					if (++i % 5 == 0) {
+						u64 mean = n ? sum / n : 0, r = 0;
+
+						while ((r + 1) * (r + 1) <= mean)
+							r++;
+						host_log("gx: audin: %d.%d s: peak %d, level %lu (of 32767)\n", i / 10, i % 10,
+							 peak, (unsigned long)r);
+						peak = 0;
+						sum = n = 0;
+					}
+				}
+				audinStopAudioIn();
+				host_log("gx: audin: %d buffers captured\n", got);
+			}
+			audinExit();
+		}
+	}
+}
+#endif
+
 static void run(void *arg)
 {
 	static char *guest_env[16 + MAX_EXTRA_ENV] = {
@@ -8011,7 +9474,13 @@ static void run(void *arg)
 	/* libgxvideo is Chromium's (its root has it; Firefox's said it could
 	 * not be preloaded, in every process). */
 	if (!guest_is_chromium)
+#ifdef __SWITCH2__
+		/* librt.so.1 (empty): by the only way that reaches Firefox's
+		 * processes, which it gives a LD_LIBRARY_PATH of its own. */
+		guest_env[4] = multi_process ? "LD_PRELOAD=/run/libgxproc.so:/run/gx/librt.so.1" : "LD_PRELOAD=";
+#else
 		guest_env[4] = multi_process ? "LD_PRELOAD=/run/libgxproc.so" : "LD_PRELOAD=";
+#endif
 	struct __lkl__kernel_timespec now = { .tv_sec = time(NULL) };
 	long params[6] = { LKL_CLOCK_REALTIME, (long)&now };
 	int ret, net_id = -1, disk_id = -1, profile_id = -1;
@@ -8034,7 +9503,7 @@ static void run(void *arg)
 	if (!ret && root_image_name) {
 		char path[512];
 
-		snprintf(path, sizeof(path), GX_DIR "/%s", root_image_name);
+		snprintf(path, sizeof(path), "%s/%s", gx_app_dir(), root_image_name);
 		root_image.file = fopen(path, "rb");
 		if (root_image.file) {
 			FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
@@ -8056,7 +9525,7 @@ static void run(void *arg)
 	if (hostfs_nx_init())
 		host_log("gx: the SD card cannot be shared with the kernel: no downloads folder\n");
 	if (!ret && profile_name && disk_id >= 0) {
-		snprintf(old_profile_path, sizeof(old_profile_path), GX_DIR "/%s", profile_name);
+		snprintf(old_profile_path, sizeof(old_profile_path), "%s/%s", gx_app_dir(), profile_name);
 		profile_image.file = fopen(old_profile_path, "r+b");
 		if (!profile_image.file) {
 			unpack_profile(old_profile_path);
@@ -8064,6 +9533,7 @@ static void run(void *arg)
 		}
 		if (profile_image.file) {
 			setvbuf(profile_image.file, NULL, _IOFBF, 1 << 16);
+			profile_grow_file(&profile_image);
 			profile_id = lkl_disk_add(&profile_disk);
 		}
 		if (profile_id < 0)
@@ -8111,8 +9581,8 @@ static void run(void *arg)
 		}
 		host_log("gx: root is %s\n", root_image_name);
 	} else {
-		host_log("gx: copying %s\n", GX_DIR "/sysroot");
-		if (import_tree(GX_DIR "/sysroot", ""))
+		host_log("gx: copying %s\n", gx_app_path("sysroot"));
+		if (import_tree(gx_app_path("sysroot"), ""))
 			host_exit(1);
 	}
 	populate_root();
@@ -8166,6 +9636,20 @@ static void run(void *arg)
 	 * it reaches gx, the fault dump ("gx: fault, exception ...") is logged
 	 * and the program stops; if not, the program stops without a word, the
 	 * log ending at the line before. Either way it stops: a test only. */
+	/* -xv: a Linux system call as a program has it, svc #0 (getpid), left as
+	 * it is. Horizon has no system call 0: does that reach gx (its exception
+	 * handler), so that a program could run unchanged? A test only, like -xf. */
+	if (strchr(experiment, 'v')) {
+		register uint64_t x8 __asm__("x8") = 172;
+		register uint64_t x0 __asm__("x0") = 0x5a5a;
+
+		host_log("gx: svc test: about to run svc #0 as Linux would\n");
+		sync_log();
+		__asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+		host_log("gx: svc test: came back, x0 = %#lx\n", (unsigned long)x0);
+		sync_log();
+		host_exit(0);
+	}
 	if (strchr(experiment, 'f')) {
 		volatile unsigned v;
 
@@ -8185,6 +9669,10 @@ static void run(void *arg)
 			guest_env[n++] = extra_env[i];
 		guest_env[n] = NULL;
 	}
+#if defined(__SWITCH2__) && defined(GX_PROBE_MIC)
+	/* A trial only: it listens to the microphone for five seconds. */
+	probe_sound_services();
+#endif
 	host_log("gx: running %s\n\n", guest_argv[0]);
 	gx_exec(guest_argv[0], guest_argc, guest_argv, guest_env);
 	host_exit(1);
@@ -8239,11 +9727,15 @@ static void report_kernel_use(void)
 		struct mallinfo mi = mallinfo();
 		size_t used = mi.uordblks - pool_pages * GX_PAGE - kernel_mem;
 
-		if (used > peak_host_heap)
+		if (used > peak_host_heap && used < ((size_t)1 << 40))
 			peak_host_heap = used;
-		host_log("gx: host heap: %lu MB in use (at most %lu MB), %lu MB free in it\n",
+		if ((size_t)mi.uordblks > peak_heap_all)
+			peak_heap_all = mi.uordblks;
+		host_log("gx: host heap: %lu MB in use (at most %lu MB), %lu MB free in it; all told, with the "
+			 "images' pool and the kernel's memory, %lu MB (at most %lu MB)\n",
 			 (unsigned long)(used >> 20), (unsigned long)(peak_host_heap >> 20),
-			 (unsigned long)(mi.fordblks >> 20));
+			 (unsigned long)(mi.fordblks >> 20), (unsigned long)(mi.uordblks >> 20),
+			 (unsigned long)(peak_heap_all >> 20));
 	}
 }
 
@@ -8327,8 +9819,19 @@ static void kernel_probe(void *arg)
 			 * the main thread cannot ask the kernel anything. */
 			long none[6] = { 0 };
 
-			if (profile_mounted && kernel_running)
+			if (profile_mounted && kernel_running) {
+				int fd;
+
 				lkl_syscall(__lkl__NR_sync, none);
+				/* Frozen, its journal is empty and its image clean:
+				 * it cannot be unmounted, files of it are open. */
+				fd = lkl_sys_open("/root", LKL_O_RDONLY, 0);
+				if (fd >= 0) {
+					long r = lkl_sys_ioctl(fd, 0xC0045877 /* FIFREEZE */, 0);
+
+					host_log("gx: the profile is put in order: %ld\n", r);
+				}
+			}
 			hostfs_nx_flush();
 			left = 1;
 		}
@@ -8669,6 +10172,29 @@ static void watchdog(void *arg)
 		}
 		report_kernel_use();
 		host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
+#if defined(GX_STOCK_MEMORY) && !defined(GX_RO_MEMORY)
+		{
+			/* What of the stack region is not the images' window: the
+			 * threads' stacks (STACKS_LEFT is kept for them). */
+			u64 stack = 0, stack_size = 0, used = 0, at;
+
+			svcGetInfo(&stack, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+			svcGetInfo(&stack_size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+			for (at = stack; at < stack + stack_size;) {
+				MemoryInfo mi = { 0 };
+				u32 pi;
+
+				if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || !mi.size)
+					break;
+				if (mi.type != MemType_Unmapped && (mi.addr + mi.size <= image_lo || mi.addr >= image_hi))
+					used += mi.size;
+				at = mi.addr + mi.size;
+			}
+			host_log("gx: stack region outside the images' window: %lu MB used\n",
+				 (unsigned long)(used >> 20));
+		}
+#endif
+		host_system_resource_log("10 s");
 		gx_report_threads();
 		gx_report_syscall_cost();
 		hostfs_nx_report();
@@ -8717,6 +10243,507 @@ static void display(void *arg)
 		svcSleepThread(16666666ULL);
 	}
 }
+
+#ifdef __SWITCH2__
+/* ---------- leaving to the Homebrew loader ----------
+ *
+ * The program ends by returning to the Homebrew loader, in the same process
+ * (the game hbmenu was started from), which then starts hbmenu or the
+ * launcher: so it must leave the process as it found it. Its threads
+ * ended, the guest's memory given back, every file closed, the heap as the
+ * loader made it; libounce's own way out (__libnx_exit()) closes the
+ * services, the GPU's and the window. Ended with svcExitProcess() instead,
+ * the game went with it: the HOME menu, and the game started again with R
+ * held to have hbmenu.
+ *
+ * Threads cannot be ended from outside: each ends itself where it waits.
+ * Every wait goes through the three calls wrapped below (build-nx.sh,
+ * --wrap): while leaving, a thread that comes to one, or wakes in one, ends
+ * there (svcExitThread(): its keys' destructors may wait, which would come
+ * back here; its stack is then free for threadClose()).
+ * Those waiting are woken: a condition variable's waiters signalled (each
+ * says its key in wait_slots), a handle's cancelled. A thread waking with
+ * its condition variable's mutex lets it go first.
+ */
+static volatile int dying;
+static Thread *main_self;   /* the one that does the leaving, never ended */
+
+#define WAIT_SLOTS 1024
+static volatile Handle wait_owner[WAIT_SLOTS];
+static u32 *volatile wait_key[WAIT_SLOTS];
+
+Result __real_svcWaitProcessWideKeyAtomic(u32 *mutex, u32 *key, u32 tag, u64 timeout);
+Result __real_svcWaitSynchronization(s32 *index, const Handle *handles, s32 count, u64 timeout);
+void __real_svcSleepThread(s64 nano);
+
+static inline int must_die(void)
+{
+	return __atomic_load_n(&dying, __ATOMIC_RELAXED) && threadGetSelf() != main_self;
+}
+
+static void NX_NORETURN die_here(u32 *mutex)
+{
+	if (mutex)
+		mutexUnlock((Mutex *)mutex);
+	svcExitThread();
+	__builtin_unreachable();
+}
+
+static int wait_slot_take(u32 *key)
+{
+	Handle h = threadGetCurHandle();
+	u32 first = (h * 2654435761u) >> 22;
+
+	for (int i = 0; i < 32; i++) {
+		int s = (first + i) & (WAIT_SLOTS - 1);
+		Handle expected = 0;
+
+		if (__atomic_compare_exchange_n(&wait_owner[s], &expected, h, 0, __ATOMIC_SEQ_CST,
+						__ATOMIC_SEQ_CST)) {
+			wait_key[s] = key;
+			return s;
+		}
+	}
+	return -1;
+}
+
+static void wait_slot_give(int s)
+{
+	if (s < 0)
+		return;
+	wait_key[s] = NULL;
+	__atomic_store_n(&wait_owner[s], 0, __ATOMIC_SEQ_CST);
+}
+
+Result __wrap_svcWaitProcessWideKeyAtomic(u32 *mutex, u32 *key, u32 tag, u64 timeout)
+{
+	int s;
+	Result rc;
+
+	if (must_die())
+		die_here(mutex);   /* held, about to be let go by the wait */
+	s = wait_slot_take(key);
+	rc = __real_svcWaitProcessWideKeyAtomic(mutex, key, tag, timeout);
+	wait_slot_give(s);
+	if (must_die())
+		die_here(R_SUCCEEDED(rc) ? mutex : NULL);   /* signalled: held again */
+	return rc;
+}
+
+Result __wrap_svcWaitSynchronization(s32 *index, const Handle *handles, s32 count, u64 timeout)
+{
+	int s;
+	Result rc;
+
+	if (must_die())
+		die_here(NULL);
+	s = wait_slot_take(NULL);
+	rc = __real_svcWaitSynchronization(index, handles, count, timeout);
+	wait_slot_give(s);
+	if (must_die())
+		die_here(NULL);
+	return rc;
+}
+
+void __wrap_svcSleepThread(s64 nano)
+{
+	if (must_die())
+		die_here(NULL);
+	/* Long sleeps (the watchdog's ten seconds) in pieces: leaving does
+	 * not wait for their end. */
+	while (nano > 200000000LL) {
+		__real_svcSleepThread(100000000LL);
+		nano -= 100000000LL;
+		if (must_die())
+			die_here(NULL);
+	}
+	__real_svcSleepThread(nano);
+	if (must_die())
+		die_here(NULL);
+}
+
+/* For a thread that waits in nothing wrapped (nat.c's, in poll()): it ends
+ * here while leaving, holding no lock. */
+void host_end_if_leaving(void)
+{
+	if (must_die())
+		die_here(NULL);
+}
+
+int nx_threads_sweep(int close, Handle *handles, int max, int *count);
+void hostfs_close_all(void);
+
+/*
+ * A thread ended by die_here() (svcExitThread(), not threadExit()) is still
+ * on libounce's list of threads and has its TLS array: threadClose() then
+ * refuses it (0x1759), and its stack stays mapped. What threadExit() would
+ * have done, done here for it once every other thread has ended (nothing
+ * else touches the list then).
+ */
+void gx_thread_unlink(Thread *t)
+{
+	if (t->prev_next)
+		*t->prev_next = t->next;
+	if (t->next)
+		t->next->prev_next = t->prev_next;
+	t->tls_array = NULL;
+	t->next = NULL;
+	t->prev_next = NULL;
+}
+
+static int thread_ended(Handle h)
+{
+	Result rc;
+
+	if (!h || h == envGetMainThreadHandle())
+		return 1;
+	rc = waitSingleHandle(h, 0);
+	return R_SUCCEEDED(rc) || R_VALUE(rc) == KERNELRESULT(InvalidHandle);
+}
+
+/* Where a thread that will not end is: its pc and lr from gx's start (gx.map
+ * names them). */
+static void say_where(Handle h)
+{
+	extern char _start[];
+	ThreadContext ctx;
+
+	if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused)))
+		return;
+	for (int i = 0; i < 1000 && R_FAILED(svcGetThreadContext3(&ctx, h)); i++)
+		__real_svcSleepThread(1000000);
+	if (R_SUCCEEDED(svcGetThreadContext3(&ctx, h)))
+		host_log("gx: leaving: thread %#x at gx+%#lx, from gx+%#lx\n", h,
+			 (unsigned long)(ctx.pc.x - (u64)_start), (unsigned long)(ctx.lr - (u64)_start));
+	svcSetThreadActivity(h, ThreadActivity_Runnable);
+}
+
+/* The threads not ended, their handles in alive (as many as fit); with say,
+ * which they are in the log. */
+static int threads_left(Handle *alive, int max, int say)
+{
+	int n = 0, count = 0, left;
+	Handle nx[64];
+
+	for (int i = 0; i < known_count && i < MAX_KNOWN; i++)
+		if (!thread_ended(known[i].handle)) {
+			if (n < max)
+				alive[n] = known[i].handle;
+			n++;
+			if (say) {
+				host_log("gx: leaving: %s thread %#x still there\n", known[i].what, known[i].handle);
+				say_where(known[i].handle);
+			}
+		}
+	for (int i = 0; i < START_SLOTS; i++) {
+		struct start *s = start_slots[i];
+
+		if (s && !thread_ended(s->thread.handle)) {
+			if (n < max)
+				alive[n] = s->thread.handle;
+			n++;
+		}
+	}
+	for (int i = 0; i < kept_count; i++)
+		if (!thread_ended(kept_threads[i]->handle)) {
+			if (n < max)
+				alive[n] = kept_threads[i]->handle;
+			n++;
+		}
+	left = nx_threads_sweep(0, nx, 64, &count);
+	for (int i = 0; i < count && n < max; i++) {
+		alive[n++] = nx[i];
+		if (say)
+			say_where(nx[i]);
+	}
+	if (say && left)
+		host_log("gx: leaving: %d of the kernel's threads still there\n", left);
+	return n + (left - count > 0 ? left - count : 0);
+}
+
+/* Every thread but this one ended; how many would not (0: all did). */
+static int threads_stop(void)
+{
+	Handle alive[512];
+	u64 start = armGetSystemTick();
+	int n = 0;
+
+	__atomic_store_n(&dying, 1, __ATOMIC_SEQ_CST);
+	for (int round = 0; round < 300; round++) {
+		n = threads_left(alive, 512, 0);
+		if (!n)
+			break;
+		/* Paused ones (the guest's, around a change of code) go on, to
+		 * their next wait. */
+		for (int i = 0; i < n && i < 512; i++)
+			svcSetThreadActivity(alive[i], ThreadActivity_Runnable);
+		for (int s = 0; s < WAIT_SLOTS; s++) {
+			Handle owner = wait_owner[s];
+			u32 *key = wait_key[s];
+
+			if (!owner)
+				continue;
+			if (key)
+				svcSignalProcessWideKey(key, -1);
+			else
+				svcCancelSynchronization(owner);
+		}
+		__real_svcSleepThread(10000000ULL);
+	}
+	host_log("gx: leaving: threads ended in %lu ms, %d left\n",
+		 (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000), n);
+	if (n)
+		threads_left(alive, 512, 1);
+	return n;
+}
+
+/* The ended threads' records and stacks given back. */
+static void threads_close(void)
+{
+	Handle unused[1];
+	int count, n[4] = { 0 }, failed[4] = { 0 };
+	Result first_rc = 0;
+
+#define CLOSE(kind, t) do { \
+		Result rc_; \
+		gx_thread_unlink(t); \
+		rc_ = threadClose(t); \
+		n[kind]++; \
+		if (R_FAILED(rc_)) { \
+			failed[kind]++; \
+			if (!first_rc) \
+				first_rc = rc_; \
+		} \
+	} while (0)
+	bury_threads();
+	for (int i = 0; i < START_SLOTS; i++) {
+		struct start *s = start_slots[i];
+
+		if (s && thread_ended(s->thread.handle)) {
+			start_slots[i] = NULL;
+			CLOSE(0, &s->thread);
+		}
+	}
+	for (int i = 0; i < kept_count; i++)
+		if (kept_threads[i]->handle && thread_ended(kept_threads[i]->handle)) {
+			CLOSE(1, kept_threads[i]);
+			kept_threads[i]->handle = 0;
+		}
+	n[2] = nx_threads_sweep(1, unused, 0, &count);
+	/* Libraries' threads, made through pthread: a joined one was closed
+	 * by its library already (its handle then invalid). */
+	for (int i = 0; i < LIBRARY_THREADS; i++) {
+		Thread *t = library_threads[i];
+
+		if (t && t->handle && R_SUCCEEDED(waitSingleHandle(t->handle, 0))) {
+			CLOSE(3, t);
+			t->handle = 0;
+		}
+		library_threads[i] = NULL;
+	}
+#undef CLOSE
+	host_log("gx: leaving: closed %d of ours (%d failed), %d of the host's (%d), %d libraries' (%d), "
+		 "%d kernel's not ended; first failure %#x\n", n[0], failed[0], n[1], failed[1], n[3], failed[3],
+		 n[2], first_rc);
+}
+
+/* The guest's memory given back: the images (code through RO), and the data
+ * of the alias region. */
+static int memory_give_back(void)
+{
+	u64 data = 0, failed = 0;
+	int images_failed = 0;
+
+	if (image_hi > image_lo && host_decommit_inner((void *)image_lo, image_hi - image_lo)) {
+		host_log("gx: leaving: the images were not all given back\n");
+		images_failed = 1;
+	}
+	for (u64 addr = alias_lo; addr < alias_hi;) {
+		MemoryInfo mi = { 0 };
+		u32 pi;
+		u64 lo, hi;
+
+		if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || !mi.size)
+			break;
+		lo = mi.addr < addr ? addr : mi.addr;
+		hi = mi.addr + mi.size < alias_hi ? mi.addr + mi.size : alias_hi;
+		if ((mi.type & 0xff) != MemType_Unmapped) {
+			if (mi.perm != Perm_Rw)
+				svcSetMemoryPermission((void *)lo, hi - lo, Perm_Rw);
+			if (R_SUCCEEDED(svcUnmapPhysicalMemory((void *)lo, hi - lo))) {
+				data += hi - lo;
+			} else {
+				if (!failed)
+					host_log("gx: leaving: %#lx+%#lx (type %#x) not given back\n",
+						 (unsigned long)lo, (unsigned long)(hi - lo), mi.type);
+				failed += hi - lo;
+			}
+		}
+		addr = hi;
+	}
+	host_log("gx: leaving: %lu MB of data given back, %lu MB not\n", (unsigned long)(data >> 20),
+		 (unsigned long)(failed >> 20));
+	return images_failed || failed ? -1 : 0;
+}
+
+/* What the process has, by kind, and what of the heap is not plain memory
+ * (lent to a service, mapped elsewhere): what would be in the next program's
+ * way. 0 when nothing is. */
+static int mapped_blocks, mapped_blocks_at_start = -1;   /* stacks: threads not closed */
+
+static int memory_report(const char *when)
+{
+	static const char *const names[] = { "free", "io", "normal", "code", "code data", "heap",
+		"shared", "alias", "module", "module data", "ipc", "mapped (stacks)", "tls", "transfer (isolated)",
+		"transfer", "process", "reserved", "ipc 1", "ipc 3", "kernel stack", "code ro", "code rw" };
+	u64 heap = 0, heap_size = 0, size[32] = { 0 }, total = 0, used = 0;
+	int count[32] = { 0 }, odd = 0;
+
+	svcGetInfo(&heap, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+	svcGetInfo(&heap_size, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+	for (u64 addr = 0, guard = 0; guard < 200000; guard++) {
+		MemoryInfo mi = { 0 };
+		u32 pi, type;
+
+		if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || !mi.size)
+			break;
+		type = mi.type & 0xff;
+		if (type < 32) {
+			count[type]++;
+			size[type] += mi.size;
+		}
+		if (type != MemType_Unmapped && mi.addr >= heap && mi.addr < heap + heap_size &&
+		    (type != MemType_Heap || mi.attr || mi.perm != Perm_Rw)) {
+			if (odd < 80)
+				host_log("gx: %s: heap %#lx+%#lx type %#x attr %#x perm %#x\n", when,
+					 (unsigned long)mi.addr, (unsigned long)mi.size, mi.type, mi.attr, mi.perm);
+			odd++;
+		}
+		if (type == MemType_MappedMemory)
+			host_log("gx: %s: mapped %#lx+%#lx\n", when, (unsigned long)mi.addr, (unsigned long)mi.size);
+		if (mi.addr + mi.size <= addr)
+			break;
+		addr = mi.addr + mi.size;
+	}
+	for (int t = 0; t < 32; t++)
+		if (count[t] && t != MemType_Unmapped)
+			host_log("gx: %s: %s: %d blocks, %lu KB\n", when, t < 22 ? names[t] : "?", count[t],
+				 (unsigned long)(size[t] >> 10));
+	svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+	svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+	{
+		u64 res = 0, res_used = 0;
+
+		svcGetInfo(&res, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&res_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+		host_log("gx: %s: %lu MB used of %lu, %d odd blocks in the heap, system resource %lu KB of %lu, "
+			 "RO's code mappings %d (%d at most, %lu made, %lu taken away)\n", when,
+			 (unsigned long)(used >> 20), (unsigned long)(total >> 20), odd,
+			 (unsigned long)(res_used >> 10), (unsigned long)(res >> 10), jit_count, jit_peak,
+			 jit_made, jit_unmade);
+	}
+	mapped_blocks = count[MemType_MappedMemory];
+	if (mapped_blocks_at_start < 0)
+		mapped_blocks_at_start = mapped_blocks;
+	return odd;
+}
+
+/* Everything of ours ended and given back; 0 when the process is as the
+ * loader left it but for the heap's size (loader_return()). */
+static int loader_exit(void)
+{
+	int left, log_fd = log_file ? fileno(log_file) : -1;
+
+	left = threads_stop();
+	threads_close();
+	if (left)
+		return -1;
+	/* A lock a thread held when it ended is never let go. */
+	if (!mutexTryLock(&mem_lock)) {
+		host_log("gx: leaving: the memory's lock is held\n");
+		return -1;
+	}
+	mutexUnlock(&mem_lock);
+	hostfs_close_all();
+	if (profile_image.file) {
+		fflush(profile_image.file);
+		fsync(fileno(profile_image.file));
+		fclose(profile_image.file);
+		profile_image.file = NULL;
+	}
+	for (int fd = 3; fd < 1024; fd++)
+		if (fd != log_fd && fd != log_listener && fd != log_client)
+			close(fd);
+	if (memory_give_back())
+		return -1;
+	memory_report("leaving");
+	/* The services whose memory is ours (lent to them): the network's, the
+	 * sound's, the microphone's. libounce's way out closes them too. */
+#define STEP(what) do { \
+		host_log("gx: leaving: %s\n", what); \
+		if (log_file) \
+			fflush(log_file); \
+		log_tick(); \
+	} while (0)
+	/* What the system keeps for the process, which goes on in the loader:
+	 * the processor back at its usual speed (its boost slows the GPU:
+	 * hbmenu and the launcher stayed black after a Quit that came while
+	 * boosted), and no video playing (it keeps the console awake). */
+	STEP("the processor's speed");
+	appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+	appletSetMediaPlaybackState(false);
+	STEP("the sound");
+	if (audio_started) {
+		audoutStopAudioOut();
+		audoutExit();
+	}
+	STEP("the microphone");
+	if (capture_on) {
+		audinStopAudioIn();
+		audinExit();
+	}
+	STEP("the network");
+	log_listener = log_client = -1;
+	socketExit();
+	STEP("done");
+#undef STEP
+	memory_report("services closed");
+	/* Every thread's stack given back (the main thread's alone, as at the
+	 * start): what is left in the heap is the GPU's and the window's, which
+	 * libounce's way out closes. */
+	return mapped_blocks > mapped_blocks_at_start ? -1 : 0;
+}
+#endif
+
+#ifdef __SWITCH2__
+
+/* Back to the Homebrew loader, after loader_exit(): the heap as it made it
+ * (__libnx_initheap() made it smaller for the guest), the launcher next or
+ * hbmenu, and libounce's way out (services, GPU, window) without the C
+ * library's destructors, whose threads are gone. */
+static void NX_NORETURN leave(void);
+
+static void NX_NORETURN loader_return(int launcher)
+{
+	extern void NX_NORETURN __libnx_exit(int rc);
+
+	if (envHasHeapOverride()) {
+		u64 region = 0;
+		void *base;
+
+		svcGetInfo(&region, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+		if (R_FAILED(svcSetHeapSize(&base, (u64)envGetHeapOverrideAddr() + envGetHeapOverrideSize() - region)))
+			leave();
+	}
+	if (launcher) {
+		static char args[FS_MAX_PATH + 8];
+
+		snprintf(args, sizeof(args), "\"%s\"", gx_self());
+		envSetNextLoad(gx_self(), args);
+	}
+	__libnx_exit(0);
+}
+#endif
 
 /* Ends the process. An application (Chromium NX installed as a forwarder) has
  * to tell AM it is leaving, as the Homebrew Loader does when a program
@@ -8770,6 +10797,9 @@ int main(int argc, char **argv)
 	PadState pad;
 	int choice;
 
+#ifdef __SWITCH2__
+	main_self = threadGetSelf();
+#endif
 	cores_init();
 	if (!browser_mode) {
 		extern int launcher_main(int argc, char **argv);
@@ -8790,7 +10820,7 @@ int main(int argc, char **argv)
 		consoleExit(NULL);
 		leave();   /* not a return: see __libnx_initheap() */
 	}
-	mkdir(GX_DIR, 0777);
+	mkdir(gx_app_dir(), 0777);
 	read_commands();
 	/* A menu only when there is something to choose, or when L is held. */
 	padUpdate(&pad);
@@ -8800,10 +10830,26 @@ int main(int argc, char **argv)
 		leave();   /* not a return: see __libnx_initheap() */
 	}
 	consoleClear();
-	log_file = fopen(GX_DIR "/chromium-nx.log", "w");
+	log_file = fopen(gx_app_path(GX_LOG), "w");
 	/* Written in large pieces once things run: see host_console_write(). */
 	if (log_file)
 		setvbuf(log_file, NULL, _IOFBF, 64 << 10);
+#ifdef __SWITCH2__
+	memory_report("at the start");   /* what leaving compares with */
+#if defined(GX_STOCK_MEMORY) && !defined(GX_RO_MEMORY)
+	{
+		u64 stack = 0, stack_size = 0, window = 0;
+
+		svcGetInfo(&stack, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+		svcGetInfo(&stack_size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+		for (int i = 0; i < image_piece_count; i++)
+			window += image_pieces[i].end - image_pieces[i].start;
+		host_log("gx: stack region %lu MB, %lu MB of it free; the images' window %lu MB in %d pieces\n",
+			 (unsigned long)(stack_size >> 20), (unsigned long)(images_run >> 20),
+			 (unsigned long)(window >> 20), image_piece_count);
+	}
+#endif
+#endif
 	booster_start();   /* its thread logs: once there is a log */
 	host_log("gx: %d cores (mask %#lx)\n", core_count, (unsigned long)cores);
 #ifdef __SWITCH2__
@@ -8834,6 +10880,8 @@ int main(int argc, char **argv)
 	 *   -N<url>       a page to go to once open (chrome:// ones)
 	 *   -A<l>,<t>,<r>,<b>  where the address bar is
 	 *   -l            720p on a TV too
+	 *   -4            4K on a TV (3840 x 2160), not 1080p
+	 *   -S<MB>        the profile's image made that large (never smaller)
 	 *   -p            diagnostics in the log; -t traces every syscall
 	 *   -x<letters>   experiments (b, h, p, d: see below) */
 	for (char *word = strtok(commands[choice], " "); word && guest_argc < MAX_ARGS;
@@ -8849,6 +10897,10 @@ int main(int argc, char **argv)
 			tv_mode = 1;
 		else if (!guest_argc && !strcmp(word, "-l"))
 			stay_720p = 1;   /* not 1080p on a TV: faster */
+		else if (!guest_argc && !strcmp(word, "-4"))
+			tv_4k = 1;   /* 4K on a TV: three pixels to the unit */
+		else if (!guest_argc && !strncmp(word, "-S", 2))
+			profile_size_mb = atoi(word + 2);   /* the profile's size (profile_grow_file()) */
 		else if (!guest_argc && !strcmp(word, "-F"))
 			start_full_screen = 1;   /* a site of the launcher's, full screen */
 		else if (!guest_argc && !strncmp(word, "-M", 2))
@@ -8944,8 +10996,10 @@ int main(int argc, char **argv)
 	 * The address bar wl.c knows is Chromium's: another program's fields say
 	 * themselves when they take the keys (text-input-v3), and a finger at
 	 * Chromium's address opened the keyboard over Firefox's tabs. */
-	if (!is_chromium)
+	if (!is_chromium) {
 		wl_address_bar(0, 0, 0, 0);
+		wl_output_pixels = 1;   /* Firefox: the output's size in pixels (wl.c) */
+	}
 	/* The console's theme, which Chromium has no way to ask about here (it
 	 * asks GTK or the desktop over D-Bus): dark, its windows and the pages'
 	 * prefers-color-scheme are dark too, as its "Device" setting means. */
@@ -9043,6 +11097,7 @@ int main(int argc, char **argv)
 	if (R_SUCCEEDED(threadCreate(&display_thread, display, NULL, NULL, 0x8000, 0x2C, -2))) {
 		free_cores(display_thread.handle);
 		know_thread(display_thread.handle, "display");
+		keep_thread(&display_thread);
 		threadStart(&display_thread);
 	}
 	/* These two at the guest's priority, the lowest: what they do every ten
@@ -9052,6 +11107,7 @@ int main(int argc, char **argv)
 	if (R_SUCCEEDED(threadCreate(&watchdog_thread, watchdog, NULL, NULL, 0x10000, GUEST_PRIO, -2))) {
 		free_cores(watchdog_thread.handle);
 		know_thread(watchdog_thread.handle, "watchdog");
+		keep_thread(&watchdog_thread);
 		threadStart(&watchdog_thread);
 	}
 	if (getenv("GX_PC_TRACE")) {
@@ -9059,6 +11115,7 @@ int main(int argc, char **argv)
 
 		if (R_SUCCEEDED(threadCreate(&pc_thread, pc_tracer, NULL, NULL, 0x10000, 0x2c, -2))) {
 			know_thread(pc_thread.handle, "pc");
+			keep_thread(&pc_thread);
 			threadStart(&pc_thread);
 			host_log("gx: where the guest's threads are, every 20 ms (GX_PC_TRACE)\n");
 		}
@@ -9069,6 +11126,7 @@ int main(int argc, char **argv)
 		if (R_SUCCEEDED(threadCreate(&log_net_thread, log_thread, NULL, NULL, 0x10000, 0x2c, -2))) {
 			log_threaded = 1;
 			know_thread(log_net_thread.handle, "log");
+			keep_thread(&log_net_thread);
 			threadStart(&log_net_thread);
 			host_log("gx: the network's log on a thread of its own (GX_LOG_THREAD)\n");
 		}
@@ -9076,6 +11134,7 @@ int main(int argc, char **argv)
 	if (R_SUCCEEDED(threadCreate(&probe_thread, kernel_probe, NULL, NULL, 0x10000, GUEST_PRIO, -2))) {
 		free_cores(probe_thread.handle);
 		know_thread(probe_thread.handle, "probe");
+		keep_thread(&probe_thread);
 		threadStart(&probe_thread);
 	}
 #ifdef __SWITCH2__
@@ -9088,6 +11147,7 @@ int main(int argc, char **argv)
 		    R_SUCCEEDED(threadCreate(&beacon_thread, beacon, NULL, NULL, 0x10000, 0x2C, -2))) {
 			free_cores(beacon_thread.handle);
 			know_thread(beacon_thread.handle, "beacon");
+			keep_thread(&beacon_thread);
 			threadStart(&beacon_thread);
 		}
 	}
@@ -9099,6 +11159,7 @@ int main(int argc, char **argv)
 		if (R_SUCCEEDED(threadCreate(&profiler_thread, profiler, NULL, NULL, 0x10000, 0x2C, -2))) {
 			free_cores(profiler_thread.handle);
 			know_thread(profiler_thread.handle, "profiler");
+			keep_thread(&profiler_thread);
 			threadStart(&profiler_thread);
 		}
 	}
@@ -9144,6 +11205,18 @@ int main(int argc, char **argv)
 	leaving = 1;
 	for (int i = 0; i < 500 && profile_mounted && !left; i++)
 		svcSleepThread(10000000ULL);   /* five seconds at most: the kernel may be stuck */
+#ifdef __SWITCH2__
+	/* Back to the Homebrew loader (hbmenu, or the launcher), as any
+	 * homebrew: everything of ours ended and given back first. If it
+	 * cannot be, the process ends as before (the HOME menu). */
+	int to_loader = 0;
+
+	if (!crashed) {
+		to_loader = !loader_exit();
+		host_log("gx: leaving: %s\n", !to_loader ? "not everything given back: the HOME menu" :
+			 to_launcher ? "back to the launcher" : "back to hbmenu");
+	}
+#endif
 	for (int i = 0; i < 100 && !mutexTryLock(&print_lock); i++)
 		svcSleepThread(10000000ULL);   /* not for ever: its holder may be stuck */
 	if (log_file)
@@ -9153,6 +11226,10 @@ int main(int argc, char **argv)
 		fsync(fileno(profile_image.file));
 		fclose(profile_image.file);
 	}
+#ifdef __SWITCH2__
+	if (to_loader)
+		loader_return(to_launcher);
+#endif
 	/* Back to the launcher: the program started again, as its title does
 	 * it (no --browser, no launch.txt: the launcher). Only a title can; from
 	 * the album, Quit. Not on the Switch 2, where the title is the game the

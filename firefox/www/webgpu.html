@@ -1,0 +1,49 @@
+<!doctype html><meta charset=utf-8><title>WebGPU</title>
+<body style="margin:0;background:#222;color:#fff;font:24px monospace">
+<canvas id=c width=480 height=320></canvas><pre id=s>starting</pre>
+<script>
+const s = document.getElementById('s'), say = t => { s.textContent += '\n' + t; };
+(async () => {
+  try {
+    if (!navigator.gpu) return say('no navigator.gpu (secure: ' + isSecureContext + ')');
+    const a = await navigator.gpu.requestAdapter();
+    if (!a) return say('no adapter');
+    say('adapter ' + [a.info.vendor, a.info.architecture, a.info.device, a.info.description].join(' / '));
+    const d = await a.requestDevice();
+    d.lost.then(i => say('LOST ' + i.reason + ' ' + i.message));
+    d.onuncapturederror = e => say('ERROR ' + e.error.message);
+    say('device ok');
+    const m = d.createShaderModule({ code: '@group(0) @binding(0) var<storage,read_write> b: array<u32>;' +
+      '@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3u) { b[i.x] = i.x * i.x + 1u; }' });
+    const p = await d.createComputePipelineAsync({ layout: 'auto', compute: { module: m, entryPoint: 'main' } });
+    const N = 4096, buf = d.createBuffer({ size: N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const out = d.createBuffer({ size: N * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    let e = d.createCommandEncoder(), cp = e.beginComputePass();
+    cp.setPipeline(p);
+    cp.setBindGroup(0, d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buf } }] }));
+    cp.dispatchWorkgroups(N / 64); cp.end();
+    e.copyBufferToBuffer(buf, 0, out, 0, N * 4);
+    d.queue.submit([e.finish()]);
+    await out.mapAsync(GPUMapMode.READ);
+    const r = new Uint32Array(out.getMappedRange()); let bad = 0;
+    for (let i = 0; i < N; i++) if (r[i] !== i * i + 1) bad++;
+    say('compute ' + (bad ? bad + ' WRONG' : 'ok'));
+    const x = c.getContext('webgpu'), f = navigator.gpu.getPreferredCanvasFormat();
+    x.configure({ device: d, format: f });
+    const q = d.createShaderModule({ code: '@vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {' +
+      'var p = array<vec2f,3>(vec2f(0,.8), vec2f(-.8,-.8), vec2f(.8,-.8)); return vec4f(p[i], 0, 1); }' +
+      '@fragment fn f() -> @location(0) vec4f { return vec4f(1, .4, .8, 1); }' });
+    const rp = await d.createRenderPipelineAsync({ layout: 'auto', vertex: { module: q, entryPoint: 'v' },
+      fragment: { module: q, entryPoint: 'f', targets: [{ format: f }] } });
+    say('pipeline ok'); let n = 0, t0 = performance.now(); say('');
+    (function frame() {
+      const e = d.createCommandEncoder(), k = e.beginRenderPass({ colorAttachments: [{ view: x.getCurrentTexture().createView(),
+        loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: (n % 60) / 60, a: 1 } }] });
+      k.setPipeline(rp); k.draw(3); k.end(); d.queue.submit([e.finish()]);
+      if (++n % 60 == 0) s.textContent = s.textContent.replace(/frames.*$|\n$/, m => (m[0] == '\n' ? '\n' : '') +
+        'frames ' + n + ', ' + (n * 1000 / (performance.now() - t0)).toFixed(1) + ' a second');
+      requestAnimationFrame(frame);
+    })();
+  } catch (e) { say('EXCEPTION ' + e); }
+})();
+</script>

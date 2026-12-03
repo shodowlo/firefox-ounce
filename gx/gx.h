@@ -118,6 +118,7 @@ struct gx_proc {
 	int killed;               /* its threads are to end at their next syscall */
 	int exec_done;            /* the vfork child called execve (or ended) */
 	int finishing;            /* ended, its threads gone, its files and memory going */
+	int maps_noted;           /* its /proc/self/maps is whole (gmem_maps()) */
 	void *files;              /* its files in the kernel, held, for lkl_inherit_files() */
 	struct gx_thread *main;
 	char exe[256];
@@ -181,8 +182,14 @@ int gmem_fault(uint64_t addr, int exec);
 /* Whose the memory the calling thread maps from now on is (a process's
  * number in gx_procs[]), and everything of a process's given back. */
 void gmem_owner(int process);
+/* /proc/self/maps of a process: what it maps is noted from here on, and said
+ * a line at a time. */
+void gmem_maps_note(int process, int on);
+void gmem_maps(int process, uint64_t stack_lo, uint64_t stack_hi,
+	       void (*line)(void *arg, const char *text, int len), void *arg);
 void gmem_owner_light(int process, int light);
 extern int gmem_keep_big_places;
+extern int gmem_firefox;    /* gmem.c: Firefox runs (gelf.c) */
 extern int gmem_big_anywhere;   /* gmem.c: data reservations of gigabytes anywhere */
 extern int cdp_store_button;   /* cdp.c: our button on the store's pages */
 /* The next reservations are ld.so's, for a library (gsys.c, mmap). */
@@ -237,6 +244,10 @@ enum { GX_ARENA_DATA, GX_ARENA_IMAGES };
 void host_arena_window(int kind, uint64_t *start, uint64_t *end);
 int host_commit(void *addr, size_t len, int prot);   /* zero-filled */
 int host_protect(void *addr, size_t len, int prot);
+void host_data_commit_report(void);
+void host_jit_report(void);
+void host_hostcall_report(void);
+void host_system_resource_log(const char *when);
 int host_decommit(void *addr, size_t len);
 /* Whether the memory left to commit is getting short: what the guest lets go
  * is then given back to the host rather than kept for it. */

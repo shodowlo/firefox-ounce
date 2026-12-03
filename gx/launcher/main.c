@@ -1,5 +1,5 @@
 /*
- * The launcher: what the Firefox NX tile opens. A home screen in the manner
+ * The launcher: what the Firefox Ounce tile opens. A home screen in the manner
  * of Android's (a clock, a search bar, a row of apps) and the settings; what
  * is chosen becomes the browser's command line, written to launch.txt, and
  * the Homebrew loader is asked to load this same program again, as the
@@ -16,6 +16,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <turbojpeg.h>
+#include <zlib.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,20 +32,14 @@
 
 #define W 1280
 #define H 720
-#define APP_DIR "sdmc:/switch/chromium-nx"
-#define SELF APP_DIR "/" UPDATE_PROGRAM
-#ifdef GX_RO_MEMORY
-/* The build for kaiHEN's process memory commands lives apart (build-nx.sh
- * SWITCH2_RO): itself again when its arguments do not say where it is. */
-#define SELF_FALLBACK "sdmc:/switch/chromium-nx-ro/" UPDATE_PROGRAM
-#else
-#define SELF_FALLBACK SELF
-#endif
 
 /* The browser's command line, as gx has it (host_nx.c). */
 
 extern const unsigned char icon_jpg[];
 extern const unsigned int icon_jpg_len;
+/* Firefox's logo, then the web apps', made by launcher/icons/make.py. */
+extern const unsigned char icons_bin[];
+extern const unsigned int icons_bin_len;
 
 /* ---------- drawing ---------- */
 
@@ -371,6 +366,37 @@ static void load_icon(void)
 	tjDestroy(tj);
 }
 
+/* The logos: round, 168 x 168, RGBA with their own edges. */
+#define LOGO 168
+#define LOGOS 19
+static u32 *logos;
+
+static void load_logos(void)
+{
+	uLongf n = LOGOS * LOGO * LOGO * 4;
+
+	logos = malloc(n);
+	if (logos && (uncompress((Bytef *)logos, &n, icons_bin, icons_bin_len) != Z_OK ||
+		      n != LOGOS * LOGO * LOGO * 4)) {
+		free(logos);
+		logos = NULL;
+	}
+}
+
+/* 0 when there are none. */
+static int draw_logo(int which, int cx, int cy)
+{
+	if (!logos || which < 0 || which >= LOGOS)
+		return 0;
+	for (int y = 0; y < ICON_PX; y++)
+		for (int x = 0; x < ICON_PX; x++) {
+			u32 c = logos[(which * LOGO + y * LOGO / ICON_PX) * LOGO + x * LOGO / ICON_PX];
+
+			blend_px(PX(cx) - ICON_PX / 2 + x, PX(cy) - ICON_PX / 2 + y, c | 0xFF000000u, c >> 24);
+		}
+	return 1;
+}
+
 /* ---------- settings ---------- */
 
 static struct {
@@ -381,11 +407,12 @@ static struct {
 	int check_updates;   /* update.c, when the launcher starts */
 	int hires;           /* 1080p on a TV; not: gx's -l */
 	int multiprocess;    /* -P: the browser as several processes */
-} settings = { 0, 1, 1, { 0 }, 1, 1, 0 };
+	int profile_mb;      /* -S: the profile's size; 0: as it is */
+} settings = { 0, 1, 1, { 0 }, 1, 1, 0, 0 };
 
 static void load_settings(void)
 {
-	FILE *f = fopen(APP_DIR "/settings.ini", "r");
+	FILE *f = fopen(gx_app_path("settings.ini"), "r");
 	char line[600];
 
 	for (int i = 0; i < GX_INPUTS; i++)
@@ -409,6 +436,8 @@ static void load_settings(void)
 			settings.hires = !!atoi(v);
 		else if (!strcmp(line, "multiprocess"))
 			settings.multiprocess = !!atoi(v);
+		else if (!strcmp(line, "profile_mb"))
+			settings.profile_mb = atoi(v);
 		else if (!strncmp(line, "key_", 4))
 			for (int i = 0; i < GX_INPUTS; i++)
 				if (!strcmp(line + 4, gx_inputs[i].setting))
@@ -420,13 +449,14 @@ static void load_settings(void)
 
 static void save_settings(void)
 {
-	FILE *f = fopen(APP_DIR "/settings.ini", "w");
+	FILE *f = fopen(gx_app_path("settings.ini"), "w");
 
 	if (!f)
 		return;
 	fprintf(f, "diagnostics=%d\nasync_disk=%d\npriorities=%d\ncheck_updates=%d\nhires=%d\nmultiprocess=%d\n",
 		settings.diagnostics, settings.async_disk, settings.priorities, settings.check_updates,
 		settings.hires, settings.multiprocess);
+	fprintf(f, "profile_mb=%d\n", settings.profile_mb);
 	for (int i = 0; i < GX_INPUTS; i++)
 		fprintf(f, "key_%s=%d\n", gx_inputs[i].setting, settings.keys[i]);
 	fclose(f);
@@ -479,7 +509,7 @@ static void to_url(const char *in, char *out, size_t len)
 
 static char launch_error[160];
 /* The browser is Firefox (its root firefox-full.ext4 and its profile
- * profile-ff.ext4, in /switch/chromium-nx, the folder of earlier versions):
+ * profile.ext4, next to the program: paths.h):
  * gx's line for it. */
 /* Firefox's own process keeps its JIT: extensions run there, and without it
  * they have no WebAssembly at all. */
@@ -487,43 +517,25 @@ static char launch_error[160];
 	"-w -c3 -P MOZ_CRASHREPORTER_DISABLE=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 " \
 	"MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 " \
 	"MOZ_ENABLE_WAYLAND=1 " \
-	"@firefox-full.ext4 =profile-ff.ext4 /usr/lib/firefox-esr/firefox-esr " \
-	"--profile /root/ffprofile --no-remote"
+	/* WebGPU: the driver is not certified, and its libvulkan is in /run/gx. */ \
+	"WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 LD_LIBRARY_PATH=/run/gx " \
+	"@firefox-full.ext4 =" GX_PROFILE " /usr/lib/firefox-esr/firefox-esr "
+/* go_tv: YouTube's TV page (host_nx.c, firefox_tv_page(), has the tab that
+ * shows it say it is a TV). */
+/* Told the address, Firefox does not wait for its session (and for a process). */
+#define HOME_PAGE "about:home"
+static int go_tv, go_private;
 static int go_full, go_mode, go_portrait;   /* the site being opened: full screen, the pad's mode, portrait (-F, -M, -R) */
-
-/* This program's own file, as the loader started it (the first word of its
- * arguments): another copy of it than SELF runs itself again (the Switch 2's
- * build for kaiHEN's process memory commands, in a folder of its own). */
-static const char *self_path(void)
-{
-	static char path[512];
-	const char *args = envHasArgv() ? (const char *)envGetArgv() : NULL;
-	size_t n, at = 0;
-
-	if (!args)
-		return SELF_FALLBACK;
-	if (*args == '"')
-		args++;   /* hbmenu may quote it */
-	n = strcspn(args, "\" ");
-	if (n < 5 || n + 8 >= sizeof(path) || strncmp(args + n - 4, ".nro", 4))
-		return SELF_FALLBACK;
-	if (*args == '/')
-		at = snprintf(path, sizeof(path), "sdmc:");
-	else if (strncmp(args, "sdmc:/", 6))
-		return SELF_FALLBACK;
-	memcpy(path + at, args, n);
-	path[at + n] = 0;
-	return path;
-}
 
 /* This program again, as the browser: what launch.txt says is run. */
 static int start_browser(void)
 {
-	char args[600];
+	char args[FS_MAX_PATH + 32];
 
-	snprintf(args, sizeof(args), "%s --browser", self_path());
-	if (R_FAILED(envSetNextLoad(self_path(), args))) {
-		remove(APP_DIR "/launch.txt");
+	/* Where it is, under whatever name; quoted, for its spaces. */
+	snprintf(args, sizeof(args), "\"%s\" --browser", gx_self());
+	if (R_FAILED(envSetNextLoad(gx_self(), args))) {
+		remove(gx_app_path("launch.txt"));
 		snprintf(launch_error, sizeof(launch_error), "the loader cannot start the browser");
 		return -1;
 	}
@@ -539,15 +551,46 @@ static int launch(const char *url)
 	char *p, opts[256] = "";
 	FILE *f;
 
-	/* A site of the launcher's, full screen: Firefox's kiosk mode. */
-	snprintf(cmd, sizeof(cmd), "%s%s", FIREFOX_COMMAND, go_full ? " --kiosk" : "");
+#ifdef __SWITCH2__
+	/* The guest's memory is mapped by svcMapPhysicalMemory, which Horizon
+	 * refuses a process without a system resource of its own: the game
+	 * hbmenu was started from says (Mario Kart World, Fall Guys have one;
+	 * Donkey Kong Bananza, Red Dead Redemption do not). The browser ended
+	 * at its first megabytes, back to HOME without a word. */
+	{
+		u64 sys = 0;
+
+		if (R_SUCCEEDED(svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) && !sys) {
+			snprintf(launch_error, sizeof(launch_error),
+				 "This game cannot lend Firefox its memory: start hbmenu from another game");
+			return -1;
+		}
+	}
+#endif
+
+	/* A site of the launcher's, full screen: gx's -F (F11 once the window is
+	 * there, undone from the + menu; Firefox's kiosk mode cannot be left). */
+	snprintf(cmd, sizeof(cmd), "%s--profile /root/ffprofile --no-remote%s", FIREFOX_COMMAND,
+		 go_private ? " --private-window" : "");
 	p = cmd;
 	if (settings.diagnostics)
 		strcat(opts, "-p ");
+	if (settings.profile_mb > 0)
+		snprintf(opts + strlen(opts), sizeof(opts) - strlen(opts), "-S%d ", settings.profile_mb);
+#ifdef __SWITCH2__
+	/* The Switch 2: 1080p on its own screen, 4K on a TV, or 1080p there. */
+	if (settings.hires)
+		strcat(opts, "-4 ");
+#else
 	if (!settings.hires)
 		strcat(opts, "-l ");   /* 720p on a TV too */
+#endif
 	if (go_mode)
 		snprintf(opts + strlen(opts), sizeof(opts) - strlen(opts), "-M%d ", go_mode);
+	if (go_full)
+		strcat(opts, "-F ");
+	if (go_tv)
+		strcat(opts, "-T ");   /* B is the TV's Back */
 	if (go_portrait)
 		strcat(opts, "-R ");   /* a site in portrait */
 	for (int i = 0; i < GX_INPUTS; i++)
@@ -569,7 +612,7 @@ static int launch(const char *url)
 		strcat(opts, " ");
 	}
 	snprintf(out, sizeof(out), "%s%s%s%s\n", opts, p, url[0] ? " " : "", url);
-	f = fopen(APP_DIR "/launch.txt", "w");
+	f = fopen(gx_app_path("launch.txt"), "w");
 	if (!f || fputs(out, f) < 0) {
 		if (f)
 			fclose(f);
@@ -582,7 +625,7 @@ static int launch(const char *url)
 
 /* ---------- screens ---------- */
 
-enum { HOME, SETTINGS, KEYS, DOWNLOADS, SITES, SITE_EDIT, HELP };
+enum { HOME, SETTINGS, KEYS, DOWNLOADS, SITES, SITE_EDIT, HELP, WEB_APPS };
 static int screen = HOME, focus = 1, dialog, dialog_focus;
 /* The key picker, over KEYS: open, and the key it has the focus on (gx_keys). */
 static int picking, pick_focus;
@@ -600,15 +643,15 @@ enum { DIALOG_NONE, DIALOG_CLEAR, DIALOG_DELETE, DIALOG_DELETE_SITE, DIALOG_IMPO
 
 /* Export and import (Settings, Data): the profile, the settings and the
  * sites, copied to a folder of the SD card or back. */
-#define BACKUP_DIR APP_DIR "/Backup"
-#define BACKUP_SHOWN "/switch/chromium-nx/Backup"
+#define BACKUP_DIR gx_app_path("Backup")
+#define BACKUP_SHOWN gx_sd_path("Backup")
 
 /* Lists that scroll follow the focus, unless a finger moved them (main()). */
 static int follow_focus = 1;
 
 /* ---------- the downloads (the browser's, on the SD card) ---------- */
 
-#define DOWNLOADS_DIR APP_DIR "/Downloads"
+#define DOWNLOADS_DIR gx_app_path("Downloads")
 #define MAX_DOWNLOADS 256
 #define DOWNLOAD_ROW 64
 #define DOWNLOAD_TOP 126
@@ -633,10 +676,10 @@ static void load_downloads(void)
 	download_count = 0;
 	download_scroll = 0;
 	while (d && (e = readdir(d)) && download_count < MAX_DOWNLOADS) {
-		char path[512];
+		char path[1200];
 		struct stat st;
 
-		snprintf(path, sizeof(path), DOWNLOADS_DIR "/%s", e->d_name);
+		snprintf(path, sizeof(path), "%s/%s", DOWNLOADS_DIR, e->d_name);
 		if (e->d_name[0] == '.' || stat(path, &st) || !S_ISREG(st.st_mode))
 			continue;
 		snprintf(downloads[download_count].name, sizeof(downloads[0].name), "%s", e->d_name);
@@ -649,11 +692,11 @@ static void load_downloads(void)
 
 static void delete_download(int i)
 {
-	char path[512];
+	char path[1200];
 
 	if (i < 0 || i >= download_count)
 		return;
-	snprintf(path, sizeof(path), DOWNLOADS_DIR "/%s", downloads[i].name);
+	snprintf(path, sizeof(path), "%s/%s", DOWNLOADS_DIR, downloads[i].name);
 	say(remove(path) ? "Could not delete it" : "Deleted");
 	load_downloads();
 	if (focus >= download_count)
@@ -689,20 +732,37 @@ static void status_bar(void)
 /* The places that can be touched or focused, by screen. */
 struct spot { int x, y, w, h; };
 
-#define APPS 8
-enum { APP_FIREFOX, APP_YOUTUBE, APP_SITES, APP_GITHUB, APP_DOWNLOADS, APP_HELP, APP_FIREFOX_SETTINGS,
+#define APPS 10
+enum { APP_FIREFOX, APP_PRIVATE, APP_WEB, APP_SITES, APP_ADDONS, APP_GITHUB, APP_DOWNLOADS, APP_HELP, APP_FIREFOX_SETTINGS,
        APP_SETTINGS };
-static const char *app_names[APPS] = { "Firefox", "YouTube", "My sites", "GitHub", "Downloads", "Help",
+static const char *app_names[APPS] = { "Firefox", "Private", "Web apps", "My sites", "Add-ons", "GitHub", "Downloads", "Help",
 				       "Firefox settings", "Settings" };
-#define SPAN 156
+/* The apps in two rows of five: on top what opens the web, below the tools.
+ * The focus is a place in it (1 to APPS; 0, the search bar), the app there
+ * home_order[]'s. */
+#define HOME_COLS 5
+#define SPAN 176
+#define HOME_ROW 180
+static const int home_order[APPS] = { APP_FIREFOX, APP_PRIVATE, APP_WEB, APP_SITES, APP_DOWNLOADS,
+				      APP_ADDONS, APP_FIREFOX_SETTINGS, APP_SETTINGS, APP_HELP, APP_GITHUB };
+
+/* Where an app is: its place, for the focus. */
+static int home_place(int app)
+{
+	for (int i = 0; i < APPS; i++)
+		if (home_order[i] == app)
+			return i + 1;
+	return 1;
+}
 
 static struct spot home_spot(int i)
 {
 	if (i == 0)
-		return (struct spot){ 240, 300, 800, 72 };
-	int x0 = W / 2 - APPS * SPAN / 2;
+		return (struct spot){ 240, 218, 800, 72 };
+	int x0 = W / 2 - HOME_COLS * SPAN / 2;
 
-	return (struct spot){ x0 + (i - 1) * SPAN + 8, 440, 140, 170 };
+	return (struct spot){ x0 + (i - 1) % HOME_COLS * SPAN + 8, 314 + (i - 1) / HOME_COLS * HOME_ROW, SPAN - 16,
+			      158 };
 }
 
 static void gear(int cx, int cy, float s, u32 color, u32 hole)
@@ -745,6 +805,17 @@ static void draw_app_icon(int i, int cx, int cy)
 			}
 		break;
 	}
+	case APP_ADDONS: {   /* Add-ons: pink, a white piece of a puzzle */
+		u32 pink = RGB(0xD8, 0x3A, 0x8C);
+
+		circle(cx, cy, 50, pink);
+		rrect(cx - 24, cy - 14, 40, 40, 6, TEXT);
+		circle(cx - 4, cy - 17, 9, TEXT);
+		circle(cx + 19, cy + 6, 9, TEXT);
+		circle(cx - 24, cy + 6, 8, pink);
+		circle(cx - 4, cy + 26, 8, pink);
+		break;
+	}
 	case APP_HELP:   /* Help: teal, a question mark */
 		circle(cx, cy, 50, RGB(0x12, 0x8C, 0x7E));
 		text(cx, cy + 20, 58, TEXT, CENTER, "?");
@@ -775,7 +846,9 @@ static void draw_app_icon(int i, int cx, int cy)
 		circle(cx + 32, cy + 32, 24, RGB(0x5F, 0x63, 0x68));
 		gear(cx + 32, cy + 32, 0.6f, TEXT, RGB(0x5F, 0x63, 0x68));
 		break;
-	case 0:   /* Firefox: the app's own icon, round */
+	case APP_FIREFOX:   /* Firefox: its logo; without it, the app's own icon, round */
+		if (draw_logo(0, cx, cy))
+			break;
 		if (have_icon) {
 			/* In pixels, round, its edge smoothed. */
 			float r = 50 * scale;
@@ -794,13 +867,23 @@ static void draw_app_icon(int i, int cx, int cy)
 			circle(cx, cy, 50, ACCENT);
 		}
 		break;
-	case 1:   /* YouTube: red, a white triangle */
-		circle(cx, cy, 50, RGB(0xFF, 0x00, 0x00));
-		/* The triangle, 32 wide and 36 high, pointing right; in pixels. */
-		for (int y = (int)(-18 * scale); y <= (int)(18 * scale); y++)
-			for (int x = (int)(-12 * scale); x <= (int)(20 * scale); x++)
-				if (fabsf((float)y) <= 18 * scale * (1 - (x + 12 * scale) / (32 * scale)))
-					blend_px(PX(cx) + x, PX(cy) + y, RGB(0xFF, 0xFF, 0xFF), 255);
+	case APP_PRIVATE: {   /* Private: purple, a white mask */
+		u32 purple = RGB(0x7B, 0x2F, 0xD0);
+
+		circle(cx, cy, 50, purple);
+		rrect(cx - 32, cy - 16, 64, 26, 13, TEXT);
+		circle(cx - 17, cy + 2, 15, TEXT);
+		circle(cx + 17, cy + 2, 15, TEXT);
+		circle(cx - 15, cy, 7, purple);
+		circle(cx + 15, cy, 7, purple);
+		break;
+	}
+	case APP_WEB:   /* Web apps: green, four squares */
+		circle(cx, cy, 50, RGB(0x2E, 0x9E, 0x5B));
+		rrect(cx - 24, cy - 24, 21, 21, 6, TEXT);
+		rrect(cx + 3, cy - 24, 21, 21, 6, TEXT);
+		rrect(cx - 24, cy + 3, 21, 21, 6, TEXT);
+		rrect(cx + 3, cy + 3, 21, 21, 6, TEXT);
 		break;
 	case APP_SETTINGS:   /* Settings: a gear */
 		circle(cx, cy, 50, RGB(0x5F, 0x63, 0x68));
@@ -820,9 +903,9 @@ static void draw_home(void)
 
 	/* The clock, as Android's home screen has. */
 	snprintf(s, sizeof(s), "%02d:%02d", tm->tm_hour, tm->tm_min);
-	text(W / 2, 190, 110, TEXT, CENTER, s);
+	text(W / 2, 150, 96, TEXT, CENTER, s);
 	snprintf(s, sizeof(s), "%s, %s %d", days[tm->tm_wday], months[tm->tm_mon], tm->tm_mday);
-	text(W / 2, 240, 28, TEXT_DIM, CENTER, s);
+	text(W / 2, 194, 26, TEXT_DIM, CENTER, s);
 
 	/* The search bar. */
 	struct spot b = home_spot(0);
@@ -838,25 +921,41 @@ static void draw_home(void)
 	/* The apps. */
 	for (int i = 0; i < APPS; i++) {
 		struct spot a = home_spot(i + 1);
-		int cx = a.x + a.w / 2, cy = a.y + 60;
+		int app = home_order[i], cx = a.x + a.w / 2, cy = a.y + 58;
 
 		if (focus == i + 1)
 			rrect(a.x - 6, a.y - 6, a.w + 12, a.h + 12, 28, SURFACE_HI);
-		draw_app_icon(i, cx, cy);
+		draw_app_icon(app, cx, cy);
 		int size = 24;
 
-		while (size > 16 && text_width(app_names[i], size) > SPAN - 6)
+		while (size > 16 && text_width(app_names[app], size) > SPAN - 8)
 			size--;
-		text(cx, a.y + 150, size, focus == i + 1 ? TEXT : TEXT_DIM, CENTER, app_names[i]);
+		text(cx, a.y + 144, size, focus == i + 1 ? TEXT : TEXT_DIM, CENTER, app_names[app]);
 	}
+#ifdef __SWITCH2__
+	/* Said at once, not only when the browser is asked for (launch()). */
+	{
+		static int none = -1;
+
+		if (none < 0) {
+			u64 sys = 0;
+
+			none = R_SUCCEEDED(svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) &&
+			       !sys;
+		}
+		if (none && (!toast[0] || armGetSystemTick() > toast_until))
+			text(W / 2, 676, 20, RGB(0xF2, 0x8B, 0x82), CENTER,
+			     "This game cannot lend Firefox its memory: start hbmenu from another game");
+	}
+#endif
 }
 
 /* Settings: rows, some under a heading. */
-enum { S_KEYS, S_HIRES, S_DIAG, S_DISK, S_PRIO, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET, ROWS };
+enum { S_KEYS, S_HIRES, S_DIAG, S_DISK, S_PRIO, S_SPACE, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET, ROWS };
 
 /* Where the rows are on the page of the settings, which is taller than the
  * screen: it scrolls so that the row with the focus is seen. */
-static const int settings_top[ROWS] = { 156, 288, 420, 500, 580, 712, 792, 872, 952 };
+static const int settings_top[ROWS] = { 156, 288, 420, 500, 580, 712, 792, 872, 952, 1032 };
 static int settings_scroll;
 
 static int row_y(int i)
@@ -894,6 +993,70 @@ static void row(int i, const char *title, const char *sub)
 		text(r.x + 32, r.y + 63, 20, TEXT_DIM, LEFT, sub);
 }
 
+static const char *fit(const char *s, int size, int width);
+
+/*
+ * The profile's size (gx's -S): its image on the card (profile.ext4) is made
+ * that large when the browser starts, and only ever grows (its file system
+ * cannot be made smaller in use). The sizes offered go from what it is now to
+ * what the card has room for, keeping 1 GB free, and 4000 MB at most (no
+ * file of a card formatted FAT32 is larger).
+ */
+static const int profile_sizes[] = { 256, 512, 1024, 1536, 2048, 3072, 4000 };
+#define PROFILE_SIZES ((int)(sizeof(profile_sizes) / sizeof(profile_sizes[0])))
+static long long profile_now_mb = -1, card_free_mb = -1;
+static u64 profile_space_at;
+
+static long long file_size(const char *path);
+
+/* What the card has: read again every few seconds the page is seen. */
+static void profile_space(int now)
+{
+	FsFileSystem *fs = fsdevGetDeviceFileSystem("sdmc");
+	s64 free_bytes = 0;
+	long long size;
+
+	if (!now && profile_space_at && armTicksToNs(armGetSystemTick() - profile_space_at) < 3000000000ULL)
+		return;
+	profile_space_at = armGetSystemTick();
+	size = file_size(gx_app_path(GX_PROFILE));
+	profile_now_mb = size > 0 ? size >> 20 : 256;   /* none: a new one, of 256 MB */
+	card_free_mb = fs && R_SUCCEEDED(fsFsGetFreeSpace(fs, "/", &free_bytes)) ? free_bytes >> 20 : -1;
+}
+
+/* The size the browser will have: the one asked for, or what it is. */
+static int profile_target(void)
+{
+	return settings.profile_mb > profile_now_mb ? settings.profile_mb : (int)profile_now_mb;
+}
+
+/* The next size up (dx 1) or down (-1) there is room for, if any. */
+static void profile_step(int dx)
+{
+	int target = profile_target(), to = target;
+	long long room = card_free_mb < 0 ? 0 : profile_now_mb + card_free_mb - 1024;
+
+	profile_space(1);
+	for (int i = 0; i < PROFILE_SIZES; i++) {
+		int s = profile_sizes[i];
+
+		if (dx > 0 && s > target && s <= room) {
+			to = s;
+			break;
+		}
+		if (dx < 0 && s < target && s >= profile_now_mb)
+			to = s;
+	}
+	if (dx < 0 && to == target && target > profile_now_mb)
+		to = (int)profile_now_mb;   /* back to as it is */
+	if (to == target) {
+		say(dx > 0 ? "No room for more on the SD card" : "The profile cannot be made smaller");
+		return;
+	}
+	settings.profile_mb = to > profile_now_mb ? to : 0;
+	save_settings();
+}
+
 static void draw_settings(void)
 {
 	/* The bar at the top: back, title. */
@@ -911,20 +1074,46 @@ static void draw_settings(void)
 	line(1064, row_y(S_KEYS) + 54, 1078, row_y(S_KEYS) + 40, 4, TEXT_DIM);
 
 	text(192, row_y(S_HIRES) - 14, 20, ACCENT, LEFT, "Screen");
+#ifdef __SWITCH2__
+	row(S_HIRES, "4K on a TV", "Sharper in the dock; 1080p is faster");
+#else
 	row(S_HIRES, "1080p on a TV", "Sharper in the dock; 720p is faster");
+#endif
 	switch_widget(1024, row_y(S_HIRES) + 21, settings.hires);
 
 	text(192, row_y(S_DIAG) - 14, 20, ACCENT, LEFT, "Advanced");
-	row(S_DIAG, "Diagnostics", "Profiler and network errors in chromium-nx.log");
+	row(S_DIAG, "Diagnostics", "Profiler and network errors in " GX_LOG);
 	switch_widget(1024, row_y(S_DIAG) + 21, settings.diagnostics);
 	row(S_DISK, "Background disk reads", "The SD card is read without stopping other work");
 	switch_widget(1024, row_y(S_DISK) + 21, settings.async_disk);
 	row(S_PRIO, "Thread priorities", "Display, video and sound go before page scripts");
 	switch_widget(1024, row_y(S_PRIO) + 21, settings.priorities);
 
-	text(192, row_y(S_CLEAR) - 14, 20, ACCENT, LEFT, "Data");
+	text(192, row_y(S_SPACE) - 14, 20, ACCENT, LEFT, "Data");
+	{
+		char sub[160], value[32];
+
+		profile_space(0);
+		if (card_free_mb >= 0)
+			snprintf(sub, sizeof(sub), "Now %lld MB; %.1f GB free on the SD card. It never gets smaller",
+				 profile_now_mb, card_free_mb / 1024.0);
+		else
+			snprintf(sub, sizeof(sub), "Now %lld MB. It never gets smaller", profile_now_mb);
+		row(S_SPACE, "Profile size", fit(sub, 20, 760));
+		snprintf(value, sizeof(value), "%d MB", profile_target());
+		text(1076, row_y(S_SPACE) + 48, 24, focus == S_SPACE ? ACCENT : TEXT_DIM, RIGHT, value);
+		if (focus == S_SPACE) {
+			int w = text_width(value, 24);
+
+			text(1076 - w - 14, row_y(S_SPACE) + 48, 24, ACCENT, RIGHT, "<");
+			text(1104, row_y(S_SPACE) + 48, 24, ACCENT, RIGHT, ">");
+		}
+	}
 	row(S_CLEAR, "Clear browsing data", "Cookies, history, cache, logins and extensions");
-	row(S_EXPORT, "Export profile", "Browsing data, settings and sites, to " BACKUP_SHOWN);
+	char backup_row[FS_MAX_PATH + 64];
+
+	snprintf(backup_row, sizeof(backup_row), "Browsing data, settings and sites, to %s", BACKUP_SHOWN);
+	row(S_EXPORT, "Export profile", fit(backup_row, 20, 880));
 	row(S_IMPORT, "Import profile", "What was exported, in place of what there is now");
 	row(S_RESET, "Reset settings", "These settings and the keys as they first were");
 
@@ -936,7 +1125,7 @@ static void draw_settings(void)
 	line(64, 88, 82, 106, 5, TEXT);
 	text(104, 100, 36, TEXT, LEFT, "Settings");
 	text(W - 40, 98, 20, TEXT_DIM, RIGHT,
-	     "Firefox NX " GX_VERSION "  \xC2\xB7  Firefox ESR 153 on Linux (LKL)");
+	     "Firefox Ounce " GX_VERSION "  \xC2\xB7  Firefox ESR 153 on Linux (LKL)");
 }
 
 /* The keys screen: the inputs in two columns of ten. */
@@ -1051,7 +1240,7 @@ static void draw_downloads(void)
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
 	text(104, 100, 36, TEXT, LEFT, "Downloads");
-	text(W - 40, 98, 20, TEXT_DIM, RIGHT, "/switch/chromium-nx/Downloads");
+	text(W - 40, 98, 20, TEXT_DIM, RIGHT, fit(gx_sd_path("Downloads"), 20, 800));
 	if (!download_count) {
 		text(W / 2, 360, 26, TEXT_DIM, CENTER, "Nothing downloaded yet");
 		return;
@@ -1083,7 +1272,7 @@ static void draw_downloads(void)
 /* ---------- the user's own sites ---------- */
 
 #define MAX_SITES 32
-#define SITES_FILE APP_DIR "/sites.ini"
+#define SITES_FILE gx_app_path("sites.ini")
 #define SITE_ROW 180       /* a row of the grid */
 #define SITE_TOP 130
 #define SITE_ROWS 3        /* rows seen at once */
@@ -1238,6 +1427,60 @@ static void draw_sites(void)
 	}
 }
 
+/* ---------- the web apps: a selection of sites, always the same ---------- */
+
+static const struct web_app {
+	const char *name, *url;
+	int tv;
+} web_apps[] = {   /* in the order of the logos, after Firefox's */
+	{ "YouTube", "https://www.youtube.com/tv", 1 },
+	{ "YouTube Music", "https://music.youtube.com/", 0 },
+	{ "Twitch", "https://www.twitch.tv/", 0 },
+	{ "TikTok", "https://www.tiktok.com/", 0 },
+	{ "SoundCloud", "https://soundcloud.com/discover", 0 },
+	{ "Reddit", "https://www.reddit.com/", 0 },
+	{ "X", "https://x.com/", 0 },
+	{ "Bluesky", "https://bsky.app/", 0 },
+	{ "Instagram", "https://www.instagram.com/", 0 },
+	{ "Pinterest", "https://www.pinterest.com/", 0 },
+	{ "Discord", "https://discord.com/app", 0 },
+	{ "WhatsApp", "https://web.whatsapp.com/", 0 },
+	{ "Wikipedia", "https://www.wikipedia.org/", 0 },
+	{ "Internet Archive", "https://archive.org/", 0 },
+	{ "Google Maps", "https://www.google.com/maps", 0 },
+	{ "Chess.com", "https://www.chess.com/", 0 },
+	{ "Speedtest", "https://www.speedtest.net/", 0 },
+	{ "GitHub", "https://github.com/", 0 },
+};
+#define WEB_APP_COUNT ((int)(sizeof(web_apps) / sizeof(web_apps[0])))
+
+static struct spot web_tile(int i)
+{
+	int x0 = (W - SITE_COLS * SITE_SPAN) / 2;
+
+	return (struct spot){ x0 + i % SITE_COLS * SITE_SPAN + 10, SITE_TOP + i / SITE_COLS * SITE_ROW,
+			      SITE_SPAN - 20, 170 };
+}
+
+static void draw_web_apps(void)
+{
+	line(64, 88, 82, 70, 5, TEXT);
+	line(64, 88, 82, 106, 5, TEXT);
+	text(104, 100, 36, TEXT, LEFT, "Web apps");
+	for (int i = 0; i < WEB_APP_COUNT; i++) {
+		struct spot t = web_tile(i);
+		int cx = t.x + t.w / 2, cy = t.y + 60;
+
+		if (focus == i)
+			rrect(t.x - 6, t.y - 6, t.w + 12, t.h + 12, 28, SURFACE_HI);
+		if (!draw_logo(i + 1, cx, cy)) {
+			circle(cx, cy, 50, site_color(web_apps[i].name));
+			text(cx, cy + 19, 52, TEXT, CENTER, initial(web_apps[i].name));
+		}
+		text(cx, t.y + 150, 22, focus == i ? TEXT : TEXT_DIM, CENTER, fit(web_apps[i].name, 22, t.w));
+	}
+}
+
 static int edit_rows(void)
 {
 	return edit_index >= 0 ? E_DELETE + 1 : E_SAVE + 1;
@@ -1320,13 +1563,14 @@ static const struct {
 	{ 0, "Controls", "Browser, Keyboard & mouse or Controller (below)" },
 	{ 0, "Keyboard", "Types text into the page" },
 	{ 0, "Clipboard", "Copies what is selected, pastes where the text cursor is" },
-	{ 0, "Leave", "Launcher comes back here, Quit closes Firefox NX" },
+	{ 0, "Private", "Nothing is kept of it, and extensions are off" },
+	{ 0, "Leave", "Launcher comes back here, Quit closes Firefox Ounce" },
 	{ 1, "Games", NULL },
 	{ 0, "Keyboard & mouse", "The pad is a keyboard and a mouse; its keys are in Settings" },
 	{ 0, "Controller", "Pages see an Xbox controller: the Switch's B is its A" },
 	{ 0, "", "In that mode, hold + for the menu (a short press is Start)" },
 	{ 1, "Files", NULL },
-	{ 0, "Downloads", "Saved in /switch/chromium-nx/Downloads on the SD card" },
+	{ 0, "Downloads", "Saved in the Downloads folder next to the program" },
 	{ 0, "Sending a file", "A page's file button shows the SD card's folders" },
 };
 #define HELP_COUNT ((int)(sizeof(help_lines) / sizeof(help_lines[0])))
@@ -1435,7 +1679,7 @@ static void draw_dialog(void)
 		text(W / 2, 382, 22, TEXT_DIM, CENTER, "are replaced by those of the backup.");
 	} else if (dialog == DIALOG_EXPORT) {
 		text(W / 2, 300, 32, TEXT, CENTER, "Replace the backup?");
-		text(W / 2, 350, 22, TEXT_DIM, CENTER, "There is one already in " BACKUP_SHOWN ".");
+		text(W / 2, 350, 22, TEXT_DIM, CENTER, "There is one already in the Backup folder.");
 		text(W / 2, 382, 22, TEXT_DIM, CENTER, "It is replaced by what there is now.");
 	} else if (dialog == DIALOG_RESET) {
 		text(W / 2, 300, 32, TEXT, CENTER, "Reset the settings?");
@@ -1490,7 +1734,7 @@ static struct spot upd_spot(int i)
 
 static void show_image_dialog(void)
 {
-	upd_missing = access(APP_DIR "/" UPDATE_IMAGE, F_OK) != 0;
+	upd_missing = access(gx_app_path(UPDATE_IMAGE), F_OK) != 0;
 	upd = UD_IMAGE;
 	upd_focus = 1;
 }
@@ -1545,7 +1789,7 @@ static int update_tick(void)
 			char s[200];
 
 			snprintf(s, sizeof(s), "No release found (%s)", us.error[0] ? us.error : "no connection");
-			say(us.latest[0] ? "Firefox NX is up to date" : s);
+			say(us.latest[0] ? "Firefox Ounce is up to date" : s);
 		}
 	}
 	if (upd == UD_PROGRESS) {
@@ -1580,7 +1824,7 @@ static void draw_update(void)
 	rrect(220, 190, 840, 350, 28, SURFACE);
 	switch (upd) {
 	case UD_UPDATE:
-		snprintf(s, sizeof(s), "Firefox NX %s is available", us.latest);
+		snprintf(s, sizeof(s), "Firefox Ounce %s is available", us.latest);
 		text(W / 2, 262, 32, TEXT, CENTER, s);
 		snprintf(s, sizeof(s), "You have %s. To download: %s.", GX_VERSION, megabytes(us.update_bytes));
 		text(W / 2, 318, 22, TEXT_DIM, CENTER, s);
@@ -1591,16 +1835,16 @@ static void draw_update(void)
 	case UD_IMAGE:
 		text(W / 2, 262, 32, TEXT, CENTER,
 		     upd_missing ? "Firefox's image is missing" : "Firefox's image is not this version's");
-		text(W / 2, 312, 22, TEXT_DIM, CENTER, "Firefox NX " GX_VERSION " needs this file:");
+		text(W / 2, 312, 22, TEXT_DIM, CENTER, "Firefox Ounce " GX_VERSION " needs this file:");
 		text(W / 2, 344, 22, TEXT, CENTER, UPDATE_IMAGE);
 		if (us.image_bytes) {
-			snprintf(s, sizeof(s), "Download it now (%s), or put it in /switch/chromium-nx.",
+			snprintf(s, sizeof(s), "Download it now (%s), or put it next to the program.",
 				 megabytes(us.image_bytes));
 			text(W / 2, 384, 20, TEXT_DIM, CENTER, s);
 			upd_button(0, "Later");
 			upd_button(1, "Download");
 		} else {
-			text(W / 2, 384, 20, TEXT_DIM, CENTER, "Put it in /switch/chromium-nx on the SD card.");
+			text(W / 2, 384, 20, TEXT_DIM, CENTER, "Put it next to the program on the SD card.");
 			upd_button(1, "OK");
 		}
 		break;
@@ -1637,6 +1881,7 @@ static void draw_hints(void)
 			screen == SITES ? (focus ? "A  Open     X  Edit     B  Back" : "A  Add     B  Back") :
 			screen == SITE_EDIT ? "A  Change     B  Cancel" :
 			screen == HELP ? "B  Back" :
+			screen == WEB_APPS ? "A  Open full screen     B  Back" :
 			"A  Change     B  Back     +  Exit";
 
 	text(W / 2, H - 18, 20, TEXT_DIM, CENTER, h);
@@ -1677,11 +1922,11 @@ static void clear_data(void)
 	FsFileSystem *fs = fsdevGetDeviceFileSystem("sdmc");
 	int cleared = 0;
 
-	if (fs && R_SUCCEEDED(fsFsDeleteDirectoryRecursively(fs, "/switch/chromium-nx/profile")))
+	if (fs && R_SUCCEEDED(fsFsDeleteDirectoryRecursively(fs, gx_sd_path("profile"))))
 		cleared = 1;
 	if (fs)
-		fsFsDeleteFile(fs, "/switch/chromium-nx/.gx-links");
-	if (!remove(APP_DIR "/profile-ff.ext4"))
+		fsFsDeleteFile(fs, gx_sd_path(".gx-links"));
+	if (!remove(gx_app_path(GX_PROFILE)))
 		cleared = 1;
 	say(cleared ? "Browsing data cleared" : "Nothing to clear");
 }
@@ -1699,7 +1944,7 @@ static void reset_settings(void)
 /* Export and import: the files copied a piece at a time, a frame's worth
  * each frame, so that the screen says how far it has come. Each goes to a
  * file of its own first, which takes its name once it is whole. */
-static const char *const backup_files[] = { "profile-ff.ext4", "settings.ini", "sites.ini" };
+static const char *const backup_files[] = { GX_PROFILE, "settings.ini", "sites.ini" };
 #define BACKUP_FILES 3
 #define COPY_CHUNK (1 << 20)
 
@@ -1715,7 +1960,7 @@ static void job_path(char *out, size_t room, int to, int file)
 	/* to: where the file goes (1), or where it comes from (0). */
 	int backup = to != job.importing;
 
-	snprintf(out, room, "%s/%s", backup ? BACKUP_DIR : APP_DIR, backup_files[file]);
+	snprintf(out, room, "%s/%s", backup ? BACKUP_DIR : gx_app_dir(), backup_files[file]);
 }
 
 static long long file_size(const char *path)
@@ -1727,7 +1972,7 @@ static long long file_size(const char *path)
 
 static int backup_exists(void)
 {
-	char path[256];
+	char path[1024];
 
 	for (int i = 0; i < BACKUP_FILES; i++) {
 		snprintf(path, sizeof(path), "%s/%s", BACKUP_DIR, backup_files[i]);
@@ -1739,7 +1984,7 @@ static int backup_exists(void)
 
 static void job_end(const char *said)
 {
-	char part[300];
+	char part[1100];
 
 	if (job.in)
 		fclose(job.in);
@@ -1762,7 +2007,7 @@ static void job_end(const char *said)
 
 static void start_job(int importing)
 {
-	char path[300];
+	char path[1024];
 
 	memset(&job, 0, sizeof(job));
 	job.importing = importing;
@@ -1787,11 +2032,11 @@ static void start_job(int importing)
 /* Each frame: a little more of the copy. */
 static void job_step(void)
 {
-	char from[300], to[300], part[310];
+	char from[1024], to[1024], part[1100];
 
 	for (int pieces = 0; job.active && pieces < 16; pieces++) {
 		if (job.file >= BACKUP_FILES) {
-			job_end(job.importing ? "Profile imported" : "Profile exported to " BACKUP_SHOWN);
+			job_end(job.importing ? "Profile imported" : "Profile exported to the Backup folder");
 			return;
 		}
 		job_path(from, sizeof(from), 0, job.file);
@@ -1885,6 +2130,12 @@ static int activate(void)
 		dialog = 0;
 		return NONE;
 	}
+	if (screen == WEB_APPS) {
+		snprintf(go_url, sizeof(go_url), "%s", web_apps[focus].url);
+		go_full = 1;
+		go_tv = web_apps[focus].tv;
+		return GO;
+	}
 	if (screen == SITES) {
 		if (!focus) {
 			memset(&editing, 0, sizeof(editing));
@@ -1969,9 +2220,9 @@ static int activate(void)
 		return NONE;
 	}
 	if (screen == HOME) {
-		go_full = go_mode = go_portrait = 0;
+		go_full = go_mode = go_portrait = go_tv = go_private = 0;
 		follow_focus = 1;
-		switch (focus - 1) {
+		switch (focus > 0 && focus <= APPS ? home_order[focus - 1] : -1) {
 		case -1:
 			if (ask("Search", "Search or type a web address", NULL, in, sizeof(in))) {
 				to_url(in, go_url, sizeof(go_url));
@@ -1984,11 +2235,16 @@ static int activate(void)
 			 * "privilegedabout" process meanwhile, the one content
 			 * process the Switch 2 has room for, and every site after it
 			 * then waited forever for a "web" one. */
-			snprintf(go_url, sizeof(go_url), "about:blank");
+			snprintf(go_url, sizeof(go_url), HOME_PAGE);
 			return GO;
-		case APP_YOUTUBE:
-			snprintf(go_url, sizeof(go_url), "https://www.youtube.com/");
+		case APP_PRIVATE:
+			snprintf(go_url, sizeof(go_url), "about:privatebrowsing");
+			go_private = 1;
 			return GO;
+		case APP_WEB:
+			screen = WEB_APPS;
+			focus = 0;
+			return NONE;
 		case APP_SITES:
 			load_sites();
 			screen = SITES;
@@ -2000,7 +2256,10 @@ static int activate(void)
 			help_scroll = 0;
 			return NONE;
 		case APP_GITHUB:
-			snprintf(go_url, sizeof(go_url), "https://github.com/" UPDATE_REPO);
+			snprintf(go_url, sizeof(go_url), "https://github.com/shodowlo/firefox-ounce");
+			return GO;
+		case APP_ADDONS:
+			snprintf(go_url, sizeof(go_url), "https://addons.mozilla.org/firefox/extensions/");
 			return GO;
 		case APP_DOWNLOADS:
 			load_downloads();
@@ -2034,6 +2293,9 @@ static int activate(void)
 	case S_PRIO:
 		settings.priorities = !settings.priorities;
 		break;
+	case S_SPACE:
+		profile_step(1);
+		return NONE;
 	case S_CLEAR:
 		dialog = DIALOG_CLEAR;
 		dialog_focus = 0;
@@ -2051,7 +2313,7 @@ static int activate(void)
 			dialog = DIALOG_IMPORT;
 			dialog_focus = 0;
 		} else {
-			say("No backup in " BACKUP_SHOWN);
+			say("No backup in the Backup folder");
 		}
 		return NONE;
 	case S_RESET:
@@ -2085,20 +2347,23 @@ static void back(void)
 		focus = S_KEYS;
 	} else if (screen == DOWNLOADS) {
 		screen = HOME;
-		focus = 1 + APP_DOWNLOADS;
+		focus = home_place(APP_DOWNLOADS);
 	} else if (screen == SITE_EDIT) {
 		screen = SITES;
 		focus = edit_index >= 0 ? edit_index + 1 : 0;
 		follow_focus = 1;
 	} else if (screen == SITES) {
 		screen = HOME;
-		focus = 1 + APP_SITES;
+		focus = home_place(APP_SITES);
+	} else if (screen == WEB_APPS) {
+		screen = HOME;
+		focus = home_place(APP_WEB);
 	} else if (screen == HELP) {
 		screen = HOME;
-		focus = 1 + APP_HELP;
+		focus = home_place(APP_HELP);
 	} else if (screen == SETTINGS) {
 		screen = HOME;
-		focus = APPS;
+		focus = home_place(APP_SETTINGS);
 	}
 }
 
@@ -2119,6 +2384,13 @@ static void move(int dx, int dy)
 	follow_focus = 1;
 	if (screen == HELP) {
 		set_scroll(help_scroll + dy * 72);
+		return;
+	}
+	if (screen == WEB_APPS) {
+		int to = focus + dx + dy * SITE_COLS;
+
+		if (to >= 0 && to < WEB_APP_COUNT && (dy || to / SITE_COLS == focus / SITE_COLS))
+			focus = to;
 		return;
 	}
 	if (screen == SITES) {
@@ -2156,14 +2428,24 @@ static void move(int dx, int dy)
 		return;
 	}
 	if (screen == HOME) {
+		/* Up and down: the search bar, the first row, the second; left
+		 * and right within a row. */
 		if (dy < 0)
-			focus = 0;
+			focus = focus > HOME_COLS ? focus - HOME_COLS : 0;
 		else if (dy > 0 && focus == 0)
 			focus = 1;
-		else if (dx && focus > 0)
-			focus = focus + dx < 1 ? 1 : focus + dx > APPS ? APPS : focus + dx;
+		else if (dy > 0 && focus + HOME_COLS <= APPS)
+			focus += HOME_COLS;
+		else if (dx && focus > 0) {
+			int col = (focus - 1) % HOME_COLS + dx;
+
+			if (col >= 0 && col < HOME_COLS && focus + dx <= APPS)
+				focus += dx;
+		}
 		return;
 	}
+	if (dx && focus == S_SPACE)
+		profile_step(dx);
 	if (dy)
 		focus = focus + dy < 0 ? 0 : focus + dy >= ROWS ? ROWS - 1 : focus + dy;
 }
@@ -2192,6 +2474,18 @@ static int tap(int x, int y)
 	if (screen == HELP) {
 		if (x < 140 && y < 150)
 			back();
+		return NONE;
+	}
+	if (screen == WEB_APPS) {
+		if (x < 140 && y < 150) {
+			back();
+			return NONE;
+		}
+		for (int i = 0; i < WEB_APP_COUNT; i++)
+			if (inside(web_tile(i), x, y)) {
+				focus = i;
+				return activate();
+			}
 		return NONE;
 	}
 	if (screen == SITES) {
@@ -2279,17 +2573,17 @@ int launcher_main(int argc, char **argv)
 
 	/* Left by an older version, when the browser was a program of its own
 	 * and its command line a file the build wrote (not DEV=1's menu). */
-	remove(APP_DIR "/gx.nro");
-	if ((old = fopen(APP_DIR "/programs.txt", "r"))) {
+	remove(gx_app_path("gx.nro"));
+	if ((old = fopen(gx_app_path("programs.txt"), "r"))) {
 		char first[32] = "";
 		int built = fgets(first, sizeof(first), old) && !strncmp(first, "[Chromium NX]", 13);
 
 		fclose(old);
 		if (built)
-			remove(APP_DIR "/programs.txt");
+			remove(gx_app_path("programs.txt"));
 	}
 	/* A launch asked for and not carried out (a test writes one): it is. */
-	if (!access(APP_DIR "/launch.txt", F_OK) && !start_browser())
+	if (!access(gx_app_path("launch.txt"), F_OK) && !start_browser())
 		return 0;
 
 	plInitialize(PlServiceType_User);
@@ -2309,11 +2603,12 @@ int launcher_main(int argc, char **argv)
 		goto out;
 	}
 	load_icon();
+	load_logos();
 	framebufferCreate(&fb, nwindowGetDefault(), PW, PH, PIXEL_FORMAT_RGBA_8888, 2);
 	framebufferMakeLinear(&fb);
 	/* No looking for updates: the releases on GitHub are still Chromium's,
 	 * and one would replace this program. */
-	if (access(APP_DIR "/" UPDATE_IMAGE, F_OK))
+	if (access(gx_app_path(UPDATE_IMAGE), F_OK))
 		show_image_dialog();
 
 	while (appletMainLoop()) {
@@ -2329,7 +2624,10 @@ int launcher_main(int argc, char **argv)
 		}
 		if (update_tick()) {
 			/* The new program, in this one's place. */
-			envSetNextLoad(SELF, SELF);
+			char args[FS_MAX_PATH + 8];
+
+			snprintf(args, sizeof(args), "\"%s\"", gx_self());
+			envSetNextLoad(gx_self(), args);
 			result = QUIT;
 			break;
 		}
@@ -2420,7 +2718,7 @@ int launcher_main(int argc, char **argv)
 			touching = 0;
 		}
 		/* No browser without its image: what to do about it instead. */
-		if (result == GO && access(APP_DIR "/" UPDATE_IMAGE, F_OK)) {
+		if (result == GO && access(gx_app_path(UPDATE_IMAGE), F_OK)) {
 			show_image_dialog();
 			result = NONE;
 		}
@@ -2433,6 +2731,7 @@ int launcher_main(int argc, char **argv)
 			if (!launch(go_url))
 				break;
 			say(launch_error);
+			toast_until = armGetSystemTick() + armNsToTicks(6000000000ULL);   /* long enough to read */
 			result = NONE;
 			continue;
 		}
@@ -2448,6 +2747,8 @@ int launcher_main(int argc, char **argv)
 			draw_sites();
 		else if (screen == SITE_EDIT)
 			draw_site_edit();
+		else if (screen == WEB_APPS)
+			draw_web_apps();
 		else if (screen == HELP)
 			draw_help();
 		else
@@ -2471,6 +2772,7 @@ out:
 	update_exit();
 	for (int i = 0; i < GLYPHS; i++)
 		free(glyphs[i].bits);
+	free(logos);
 	if (face)
 		FT_Done_Face(face);
 	if (ft)

@@ -18,6 +18,61 @@
 	.type gx_svc_trampoline, %function
 	.balign 4
 gx_svc_trampoline:
+#if defined(__SWITCH__) || defined(__SWITCH2__)
+	/* clock_gettime() on a clock gsys.c knows (real, monotonic, coarse,
+	 * boot: the counter plus an offset, fast_clock_gettime()), answered
+	 * here without a frame, as Linux's vDSO answers without the kernel.
+	 * YouTube scrolling asked it 35000 times a second, some 3 us each
+	 * through gx_do_syscall (the frame, the thread looked for in 256): a
+	 * tenth of a processor. Not counted in the syscall reports. x17 is free
+	 * (the veneer pushed it); the flags are kept in it. */
+	mrs	x17, nzcv
+	cmp	x8, #113
+	b.ne	9f
+	cmp	x0, #7
+	b.hi	9f
+	cmp	x0, #2			/* the process's and the thread's time: C */
+	b.eq	9f
+	cmp	x0, #3
+	b.eq	9f
+	cbz	x1, 9f
+	sub	sp, sp, #32
+	stp	x9, x10, [sp]
+	stp	x11, x12, [sp, #16]
+	adrp	x9, gx_clock_known
+	add	x9, x9, :lo12:gx_clock_known
+	add	x9, x9, x0, lsl #2
+	ldar	w10, [x9]
+	cbz	w10, 8f
+	adrp	x9, gx_clock_offset
+	add	x9, x9, :lo12:gx_clock_offset
+	ldr	x10, [x9, x0, lsl #3]
+	mrs	x11, cntpct_el0		/* host_now_ns(): armTicksToNs(), libnx's or libounce's */
+#ifdef __SWITCH2__
+	lsl	x11, x11, #5		/* 31.25 MHz: 32 ns a tick */
+#else
+	mov	x12, #625
+	mul	x11, x11, x12
+	mov	x12, #12
+	udiv	x11, x11, x12
+#endif
+	add	x11, x11, x10
+	movz	x12, #0xca00
+	movk	x12, #0x3b9a, lsl #16	/* 1000000000 */
+	udiv	x10, x11, x12
+	msub	x9, x10, x12, x11
+	stp	x10, x9, [x1]		/* tv_sec, tv_nsec */
+	ldp	x11, x12, [sp, #16]
+	ldp	x9, x10, [sp]
+	add	sp, sp, #32
+	mov	x0, #0
+	msr	nzcv, x17
+	br	x16
+8:	ldp	x11, x12, [sp, #16]
+	ldp	x9, x10, [sp]
+	add	sp, sp, #32
+9:	msr	nzcv, x17
+#endif
 	sub	sp, sp, #FRAME
 	stp	x0, x1,   [sp, #0]
 	stp	x2, x3,   [sp, #16]
@@ -227,7 +282,14 @@ gx_hostcall:
 	stp	q4, q5, [sp, #144]
 	stp	q6, q7, [sp, #176]
 	mov	x0, x16
+	mov	x1, x9
+	/* 2: counted instead (gx_hostcall_count, GX_HOSTCALL_COUNT). */
+	cmp	w12, #2
+	b.eq	5f
 	bl	gx_hostcall_trace
+	b	6f
+5:	bl	gx_hostcall_count
+6:
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]

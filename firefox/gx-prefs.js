@@ -18,12 +18,11 @@ user_pref("media.eme.enabled", false);
 // says the browser cannot play its videos (written out: a preference from
 // here stays in the profile once set).
 user_pref("media.rdd-process.enabled", true);
-// Its sound decoded in the RDD process too, not in a utility process: a stock
-// kaiHEN's room for code holds Firefox, a page's process and the RDD, no
-// fourth. Asked for by every page with a video (Reddit, YouTube...), the
-// utility process found no room, and the whole program ended there.
-user_pref("media.utility-process.enabled", false);
-user_pref("media.allow-audio-non-utility", true);
+// Its sound in the utility process, as Firefox means it (YouTube stays at 0:00
+// without it). FFmpeg in the image is a small build without dependencies, so
+// that these processes fit in the 512 mappings of code of a stock kaiHEN.
+user_pref("media.utility-process.enabled", true);
+user_pref("media.allow-audio-non-utility", false);
 // And one process for all the pages (a stock kaiHEN: a second one found no
 // room for libxul, and its tab crashed), none for a validator of scripts.
 user_pref("fission.autostart", false);
@@ -78,28 +77,3 @@ user_pref("javascript.options.wasm", true);
 // No new tab's page made ahead, in a process of its own: a process less of
 // the 2.6 GB there is (with uBlock Origin, the start ran out of it).
 user_pref("browser.newtab.preload", false);
-// Back to Firefox's own values after tests (a value set here stays in the profile).
-user_pref("dom.disable_open_during_load", true);
-user_pref("media.autoplay.default", 1);
-user_pref("browser.opaqueResponseBlocking", true);
-user_pref("devtools.console.stdout.content", false);
-user_pref("devtools.console.stdout.chrome", false);
-user_pref("browser.dom.window.dump.enabled", false);
-// Service workers on, as Firefox has them (a test had turned them off, and a
-// value set from here stays in the profile).
-user_pref("dom.serviceWorkers.enabled", true);
-// Back to Firefox's own values after the tests of 28 Nov (a value set from here
-// stays in the profile): all of SpiderMonkey's JIT, autoplay as it was.
-// All of SpiderMonkey's JIT (written out: a value set from here stays in the
-// profile, and tests of 28 Nov had it off).
-user_pref("javascript.options.ion", true);
-user_pref("javascript.options.baselinejit", true);
-user_pref("javascript.options.blinterp", true);
-user_pref("javascript.options.wasm_baselinejit", true);
-user_pref("javascript.options.wasm_optimizingjit", true);
-user_pref("media.autoplay.blocking_policy", 0);
-user_pref("dom.securecontext.allowlist", "");
-// Autoplay as Firefox has it (a test of 29 Nov had it on).
-user_pref("media.autoplay.default", 1);
-// WebGL on, as Firefox has it (a test of 1 Dec had it off).
-user_pref("webgl.disabled", false);

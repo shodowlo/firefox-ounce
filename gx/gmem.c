@@ -649,7 +649,7 @@ void gmem_hold_jit(void)
 	host_lock_release(lock);
 }
 
-static uint64_t find_free_anonymous(uint64_t size, int prot)
+static uint64_t find_free_anonymous_aligned(uint64_t size, int prot)
 {
 	uint64_t align = GX_PAGE, addr;
 
@@ -721,6 +721,23 @@ static uint64_t find_free_anonymous(uint64_t size, int prot)
 			return addr;
 	}
 	return find_free_aligned(size / GX_PAGE, align, GX_ARENA_DATA);
+}
+
+/*
+ * The alignment of the size is a wish, not what Linux promises: refused at it,
+ * a large reservation is placed at 2 MB. Through a game that lends a process
+ * with 63 GB for the data (Switch 1 games), there were three places of 16 GB
+ * at a multiple of 16 GB; each sandbox of Firefox's libraries (RLBox, wasm2c)
+ * takes 16 GB to cut 8 GB at a multiple of 8 GB out of them, and spoilt one.
+ * The fourth was refused, and its tab ended ("Your tab just crashed").
+ */
+static uint64_t find_free_anonymous(uint64_t size, int prot)
+{
+	uint64_t addr = find_free_anonymous_aligned(size, prot);
+
+	if (!addr && size > (2UL << 20) && !(prot & GX_PROT_EXEC))
+		addr = find_free_aligned(size / GX_PAGE, 2UL << 20, GX_ARENA_DATA);
+	return addr;
 }
 
 /* What a host that commits for real has to find: pages committed now and at
@@ -1256,6 +1273,20 @@ static const struct program_fix {
 	{ "/usr/lib/firefox-esr/libxul.so", { 0x76c0530 },
 	  { 0x390c411fu, 0xa8c14ffeu, 0xd65f03c0u, 0xf0015748u, 0x910bc108u, 0x52800029u, 0xc8dffd08u, 0x72aff809u },
 	  -1, 0x72a00009u | (GX_FF_JIT_MB * 16u << 5) },
+	/* A page that asks to be isolated (COOP and COEP: Cloudflare's checks,
+	 * games with SharedArrayBuffer) has a process of its own in Firefox, of
+	 * the type "webCOOP+COEP=...", which there is no room for here: it loaded
+	 * forever. It stays in the pages' process (the choice of 2, isolated,
+	 * becomes 0, "web"), and is isolated there (the last thing
+	 * BrowsingContext::CrossOriginIsolated() looks at is the process's type;
+	 * the page's own headers it has looked at before). The processes are all
+	 * in one address space here: another one would protect nothing. */
+	{ "/usr/lib/firefox-esr/libxul.so", { 0x6370e1c },
+	  { 0xd63f0100u, 0x3943a3e1u, 0xaa1303e0u, 0x94000512u, 0x394303e8u, 0x12000009u, 0x7100011fu, 0x52800048u },
+	  -1, 0x52800008u /* mov w8, #0 */ },
+	{ "/usr/lib/firefox-esr/libxul.so", { 0x6d9784c },
+	  { 0xd28001a9u, 0xf0fc9968u, 0x91132108u, 0xf2c00429u, 0x910023e1u, 0xf2e00049u, 0xa900a7e8u, 0x972eedfcu },
+	  -1, 0x52800020u /* mov w0, #1 */ },
 	/* And its pages of code one after the other: it leaves one out at
 	 * random now and then (and x11, x11, #1, added to its cursor), and RO's
 	 * 512 mappings, which neighbours can share, went on pieces of 64 KB.
@@ -1970,7 +2001,10 @@ static uint64_t first_segment(const uint8_t *first, uint64_t len)
  * made cntpct_el0 stays so: patching it again changes nothing.) With the lock
  * held: a mapping is not let go while it is copied.
  */
-#define MAX_FILE_COPIES 16
+/* From 1 MB: the libraries of 1 to 8 MB that each new tab's process maps
+ * (67 of them, 2.6 s, when it was 8 MB). */
+#define FILE_COPY_MIN (1UL << 20)
+#define MAX_FILE_COPIES 128
 static struct file_copy {
 	uint64_t dev, ino, mtime_ns, off;   /* the file and where in it */
 	uint64_t src, len;                  /* where the guest has it as read; len 0: free */
@@ -2645,7 +2679,7 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 		/* GX_NO_PENDING, GX_NO_FILECOPY: either of these turned off (trials). */
 		int whole_lib = who && !off && len >= (16UL << 20) && !(prot & (GX_PROT_WRITE | GX_PROT_EXEC)) &&
 				!(flags & GX_MAP_SHARED) && !getenv("GX_NO_PENDING");
-		int copyable = len >= (8UL << 20) && !(prot & GX_PROT_WRITE) && !(flags & GX_MAP_SHARED) &&
+		int copyable = len >= FILE_COPY_MIN && !(prot & GX_PROT_WRITE) && !(flags & GX_MAP_SHARED) &&
 			       !getenv("GX_NO_FILECOPY");
 		uint64_t had = 0, src = 0;
 
@@ -2696,7 +2730,7 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 		release(addr, size);
 		return ret;
 	}
-	if (keyed && len >= (8UL << 20) && !(prot & GX_PROT_WRITE) && !(flags & GX_MAP_SHARED))
+	if (keyed && len >= FILE_COPY_MIN && !(prot & GX_PROT_WRITE) && !(flags & GX_MAP_SHARED))
 		file_copy_keep(&key, off, !!(prot & GX_PROT_EXEC), addr, now);
 	if (now < len) {
 		struct pending model = { addr + now, addr + len, now, fd, who };
@@ -2758,6 +2792,186 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 	return (long)addr;
 }
 
+/*
+ * What is where, for /proc/self/maps (the kernel's knows nothing of this
+ * memory): the files a process mapped, noted as it does, the later over the
+ * earlier. What is there and how it may be used is the pages' own state.
+ */
+#define MAPS 2048
+static struct map_note {
+	uint64_t lo, hi, off, dev, ino;
+	int owner;                /* a process, + 1; 0: free */
+	unsigned serial;
+	char *path;               /* NULL: no file */
+} map_notes[MAPS];
+static uint8_t maps_noted[64];
+
+void gmem_maps_note(int process, int on)
+{
+	if (process < 0 || process >= (int)sizeof(maps_noted))
+		return;
+	host_lock_acquire(lock);
+	maps_noted[process] = on;
+	for (int i = 0; i < MAPS; i++)
+		if (map_notes[i].owner == process + 1) {
+			free(map_notes[i].path);
+			memset(&map_notes[i], 0, sizeof(map_notes[i]));
+		}
+	host_lock_release(lock);
+}
+
+/* Under the lock. */
+static void maps_add(uint64_t addr, uint64_t size, int fd, uint64_t off)
+{
+	static unsigned serial;
+	struct map_note *m = NULL;
+
+	if (cur_owner >= sizeof(maps_noted) || !maps_noted[cur_owner])
+		return;
+	/* One that this covers whole is no more. */
+	for (int i = 0; i < MAPS; i++) {
+		struct map_note *o = &map_notes[i];
+
+		if (o->owner == cur_owner + 1 && o->lo >= addr && o->hi <= addr + size) {
+			free(o->path);
+			memset(o, 0, sizeof(*o));
+		}
+		if (!o->owner && !m)
+			m = o;
+	}
+	if (!m)
+		return;
+	m->lo = addr;
+	m->hi = addr + size;
+	m->owner = cur_owner + 1;
+	m->serial = ++serial;
+	if (fd >= 0) {
+		char link[64], path[512];
+		long args[6] = { LKL_AT_FDCWD, (long)link, (long)path, sizeof(path) - 1 };
+		struct lkl_stat st;
+		long n;
+
+		snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", fd);
+		n = lkl_syscall(__lkl__NR_readlinkat, args);
+		path[n > 0 ? n : 0] = 0;
+		m->path = strdup(path);
+		m->off = off;
+		if (!lkl_sys_fstat(fd, &st)) {
+			m->dev = st.st_dev;
+			m->ino = st.st_ino;
+		}
+	}
+}
+
+static const struct map_note *maps_at(int process, uint64_t addr, uint64_t *until)
+{
+	const struct map_note *best = NULL;
+
+	for (int i = 0; i < MAPS; i++) {
+		const struct map_note *m = &map_notes[i];
+
+		if (m->owner != process + 1)
+			continue;
+		if (addr >= m->lo && addr < m->hi) {
+			if (!best || m->serial > best->serial)
+				best = m;
+		}
+	}
+	if (best && best->hi < *until)
+		*until = best->hi;
+	/* Where a later one begins, this one ends. */
+	for (int i = 0; i < MAPS; i++) {
+		const struct map_note *m = &map_notes[i];
+
+		if (m->owner == process + 1 && m->lo > addr && m->lo < *until)
+			*until = m->lo;
+	}
+	return best;
+}
+
+void gmem_maps(int process, uint64_t stack_lo, uint64_t stack_hi,
+	       void (*line)(void *arg, const char *text, int len), void *arg)
+{
+	char text[700];
+	uint64_t said = 0;        /* pages up to here are */
+
+	host_lock_acquire(lock);
+	for (uint64_t b = 0; b < arena_size / GX_PAGE / BLOCK_PAGES; b++) {
+		if (block_owner[b] != process + 1)
+			continue;
+		for (uint64_t p = b * BLOCK_PAGES; p < (b + 1) * BLOCK_PAGES;) {
+			uint8_t state = page_state[p] & (PG_USED | PG_HOLE | PG_SHARED | PG_PROT);
+			uint64_t q = p + 1, lo, hi, end;
+			const struct map_note *m;
+
+			if (p < said || !(state & PG_USED) || (state & PG_HOLE)) {
+				p = p < said ? said : p + 1;
+				continue;
+			}
+			/* On into the blocks of the same process that follow. */
+			while (q < arena_size / GX_PAGE && block_owner[q / BLOCK_PAGES] == process + 1 &&
+			       (page_state[q] & (PG_USED | PG_HOLE | PG_SHARED | PG_PROT)) == state)
+				q++;
+			lo = (uint64_t)arena + p * GX_PAGE;
+			hi = (uint64_t)arena + q * GX_PAGE;
+			while (lo < hi) {
+				int n, in_stack = lo >= stack_lo && lo < stack_hi;
+
+				end = hi;
+				if (in_stack && stack_hi < end)
+					end = stack_hi;
+				if (lo < stack_lo && stack_lo < end)
+					end = stack_lo;
+				m = maps_at(process, lo, &end);
+				n = snprintf(text, sizeof(text), "%lx-%lx %c%c%c%c %08lx %02x:%02x %lu ",
+					     (unsigned long)lo, (unsigned long)end,
+					     (state & GX_PROT_READ) ? 'r' : '-', (state & GX_PROT_WRITE) ? 'w' : '-',
+					     (state & GX_PROT_EXEC) ? 'x' : '-', (state & PG_SHARED) ? 's' : 'p',
+					     m && m->path ? (unsigned long)(m->off + (lo - m->lo)) : 0UL,
+					     m && m->path ? (unsigned)((m->dev >> 8) & 0xfff) : 0,
+					     m && m->path ? (unsigned)(m->dev & 0xff) : 0,
+					     m && m->path ? (unsigned long)m->ino : 0UL);
+				if (in_stack || (m && m->path)) {
+					while (n < 73)
+						text[n++] = ' ';
+					n += snprintf(text + n, sizeof(text) - n, "%s", in_stack ? "[stack]" : m->path);
+				}
+				text[n++] = '\n';
+				line(arg, text, n);
+				lo = end;
+			}
+			p = said = q;
+		}
+	}
+	host_lock_release(lock);
+}
+
+/*
+ * Halves of reservations given only in name. Each sandbox of Firefox's
+ * libraries (RLBox, wasm2c: expat, woff2, graphite...) reserves 16 GB, nothing
+ * to be read or written, to keep the 8 GB of it at a multiple of 8 GB and give
+ * the rest back at once. All of gx's processes share one window, and a game
+ * that lends a process with 63 GB of addresses for the data (Switch 1 games)
+ * left no 16 GB in one piece after a few: the tab asking ended ("Your tab just
+ * crashed"). Refused, such a reservation is given its first half, at a
+ * multiple of its size, and the second is the process's in name only: given
+ * back, nothing is done; touched (mprotect, a fixed mapping), refused.
+ */
+#define PHANTOMS 32
+static struct { uint64_t start, end; uint8_t owner; } phantom[PHANTOMS];
+
+static int in_phantom(uint64_t addr, uint64_t size)
+{
+	for (int i = 0; i < PHANTOMS; i++)
+		if (phantom[i].end && phantom[i].owner == cur_owner &&
+		    addr < phantom[i].end && addr + size > phantom[i].start)
+			return i;
+	return -1;
+}
+
+/* Firefox runs (gelf.c): a sandbox's 16 GB refused is not the end of a tab (gsys.c). */
+int gmem_firefox;
+
 long gmem_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off)
 {
 	return gmem_mmap_by(addr, len, prot, flags, fd, off, NULL);
@@ -2769,6 +2983,12 @@ long gmem_mmap_by(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint
 	long ret;
 
 	host_lock_acquire(lock);
+	if ((flags & (GX_MAP_FIXED | GX_MAP_FIXED_NOREPLACE)) && in_phantom(addr, GX_PAGE_UP(len)) >= 0) {
+		host_log("gx: a fixed mapping at %#lx, in a reservation given in name only: refused\n",
+			 (unsigned long)addr);
+		host_lock_release(lock);
+		return -GX_ENOMEM;
+	}
 	ret = do_mmap(addr, len, prot, flags, fd, off, who);
 	/* The place chosen had the kernel's own things in it (gx's window is
 	 * also where the system maps memory of its own, outside gx's knowledge,
@@ -2782,6 +3002,29 @@ long gmem_mmap_by(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint
 			host_log("gx: a mapping met the system's memory in its place: taken elsewhere\n");
 	}
 	gx_foreign_seen = 0;
+	if (ret == -GX_ENOMEM && !prot && (flags & GX_MAP_ANONYMOUS) && !(flags & GX_MAP_SHARED) &&
+	    !(flags & (GX_MAP_FIXED | GX_MAP_FIXED_NOREPLACE)) && len >= (8UL << 30) && !(len & (len - 1))) {
+		int slot = -1;
+
+		for (int i = 0; i < PHANTOMS; i++)
+			if (!phantom[i].end) {
+				slot = i;
+				break;
+			}
+		if (slot >= 0 && ((ret = do_mmap(0, len / 2, prot, flags, fd, off, who)) >= 0 || ret < -4096)) {
+			static int said;
+
+			phantom[slot].start = (uint64_t)ret + len / 2;
+			phantom[slot].end = (uint64_t)ret + len;
+			phantom[slot].owner = cur_owner;
+			if (said < 20 && ++said)
+				host_log("gx: %lu MB of addresses given as %lu MB at %#lx, the rest in name only\n",
+					 (unsigned long)(len >> 20), (unsigned long)(len >> 21), (unsigned long)ret);
+			len /= 2;
+		}
+	}
+	if (ret >= 0 || ret < -4096)
+		maps_add((uint64_t)ret, GX_PAGE_UP(len), (flags & GX_MAP_ANONYMOUS) ? -1 : fd, off);
 	host_lock_release(lock);
 	return ret;
 }
@@ -2805,7 +3048,30 @@ long gmem_munmap(uint64_t addr, uint64_t len)
 	if ((addr & (GX_PAGE - 1)) || !in_arena(addr, size))
 		return -GX_EINVAL;
 	host_lock_acquire(lock);
-	unmap_range(addr, size);
+	{
+		int i = in_phantom(addr, size);
+
+		if (i < 0) {
+			unmap_range(addr, size);
+		} else {
+			uint64_t ps = phantom[i].start, pe = phantom[i].end, end = addr + size;
+
+			/* What is around the phantom is real. */
+			if (addr < ps)
+				unmap_range(addr, ps - addr);
+			if (end > pe)
+				unmap_range(pe, end - pe);
+			/* What is left of it: one piece, or none. */
+			if (addr <= ps && end >= pe)
+				phantom[i].end = 0;
+			else if (addr <= ps)
+				phantom[i].start = end;
+			else if (end >= pe)
+				phantom[i].end = addr;
+			else
+				phantom[i].end = 0;   /* a hole in the middle: forget it all */
+		}
+	}
 	for (int i = 0; i < MAX_IMAGES; i++) {
 		struct image *img = &images[i];
 
@@ -2851,7 +3117,10 @@ void gmem_release_owner(int process)
 	uint8_t o = (uint8_t)process + 1;
 
 	host_lock_acquire(lock);
-	jit_hold[(uint8_t)process] = 0;   /* in its blocks: unmapped below */
+	jit_hold[(uint8_t)process] = 0;
+	for (int i = 0; i < PHANTOMS; i++)
+		if (phantom[i].owner == (uint8_t)process)
+			phantom[i].end = 0;   /* in its blocks: unmapped below */
 	for (uint64_t b = 0, e; b < blocks; b = e) {
 		uint64_t addr, size;
 
@@ -2891,6 +3160,11 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 	if ((addr & (GX_PAGE - 1)) || !in_arena(addr, size))
 		return -GX_ENOMEM;
 	host_lock_acquire(lock);
+	if (in_phantom(addr, size) >= 0) {
+		host_log("gx: mprotect at %#lx, in a reservation given in name only: refused\n", (unsigned long)addr);
+		host_lock_release(lock);
+		return -GX_ENOMEM;
+	}
 	if (gmem_pending)
 		pending_cut(addr, size, (prot & PG_PROT) != 0);
 	if (prot & GX_PROT_WRITE)

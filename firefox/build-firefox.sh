@@ -113,6 +113,15 @@ echo "hosts: files dns" >"$ROOT/etc/nsswitch.conf"
 echo "nameserver 10.0.2.3" >"$ROOT/etc/resolv.conf"
 echo "0123456789abcdef0123456789abcdef" >"$ROOT/etc/machine-id"
 if command -v xkbcli >/dev/null; then xkbcli compile-keymap --layout us >"$ROOT/usr/share/gx/keymap.xkb" 2>/dev/null || true; fi
+# The overlay's other keyboard layouts (overlay.c's layouts[], wl.c's
+# CDP_KEYMAP): keymap-<code>.xkb, the code and xkb's layout and variant.
+if command -v xkbcli >/dev/null; then
+  for spec in "us-intl us altgr-intl" "gb gb" "fr fr" "be be" "ch ch fr" "ca ca" "de de" "es es" "latam latam" \
+              "it it" "pt pt" "br br" "nl nl" "se se" "no no" "dk dk" "fi fi" "pl pl" "ru ru" "jp jp"; do
+    set -- $spec
+    xkbcli compile-keymap --layout "$2" ${3:+--variant "$3"} >"$ROOT/usr/share/gx/keymap-$1.xkb" 2>/dev/null || true
+  done
+fi
 
 size=$(( $(du -sm "$ROOT" | cut -f1) * 12 / 10 + 48 ))
 rm -f "$IMAGE"

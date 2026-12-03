@@ -49,6 +49,8 @@
 #define FRAME_MAX 1514
 #define MSS 1460
 #define TCP_BUFFER 65536
+#define TCP_RCVBUF_KB 512     /* the host socket's, below */
+#define TCP_SNDBUF_KB 512
 #define WINDOW 65535
 #define RETRANSMIT_MS 1000
 #define CONNECT_MS 30000
@@ -75,7 +77,10 @@ struct tcp_conn {
 	uint32_t guest_window;
 	uint8_t *buf;                      /* from the host, not yet acked: starts at snd_una */
 	uint32_t buf_len;
+	uint8_t *out;                      /* from the guest, acked, not yet taken by the host */
+	uint32_t out_len;                  /* (at most WINDOW: what our window left room for) */
 	int host_eof, fin_sent, fin_acked, guest_fin, dup_acks;
+	int host_shut;                     /* the guest's FIN passed on to the host */
 	uint64_t timer;                    /* last progress, for retransmission */
 	uint64_t active;                   /* last time anything went either way */
 	uint32_t life;                     /* which of the connections this slot has held */
@@ -111,6 +116,7 @@ struct nat {
 	uint32_t lives;                    /* connections opened so far */
 	uint16_t ip_id;
 	struct tcp_conn tcp[MAX_TCP];
+	uint16_t window;                   /* in the segments queued now: the connection's */
 	struct udp_flow udp[MAX_UDP];
 };
 
@@ -222,7 +228,7 @@ static int queue_tcp(struct nat *nat, uint32_t remote, uint16_t rport, uint16_t 
 	put32(tcp + 8, ack);
 	tcp[12] = hdr / 4 << 4;
 	tcp[13] = flags;
-	put16(tcp + 14, WINDOW);
+	put16(tcp + 14, nat->window);
 	put16(tcp + 18, 0);
 	if (flags & TH_SYN) {
 		tcp[20] = 2;               /* maximum segment size */
@@ -242,6 +248,7 @@ static void tcp_free(struct tcp_conn *c)
 	if (c->fd >= 0)
 		close(c->fd);
 	free(c->buf);
+	free(c->out);
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
 }
@@ -252,6 +259,48 @@ static void tcp_reset(struct nat *nat, struct tcp_conn *c)
 	queue_tcp(nat, c->remote, c->rport, c->gport, c->snd_nxt, c->rcv_nxt, TH_RST | TH_ACK,
 		  NULL, 0);
 	tcp_free(c);
+}
+
+/* The window the guest is told: what is left of the room for its data that
+ * the host has not taken yet. Each byte acked fills it as much as it moves
+ * the window on: its right edge never goes back. */
+static void tcp_window(struct nat *nat, struct tcp_conn *c)
+{
+	nat->window = c ? WINDOW - c->out_len : WINDOW;
+}
+
+/* What the guest sent and the host could not take yet goes to it now. Returns
+ * -1 if the connection is gone. */
+static int tcp_flush(struct nat *nat, struct tcp_conn *c)
+{
+	uint32_t before = c->out_len;
+
+	while (c->out_len) {
+		ssize_t n = send(c->fd, c->out, c->out_len, MSG_NOSIGNAL);
+
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+				break;
+			tcp_reset(nat, c);
+			return -1;
+		}
+		memmove(c->out, c->out + n, c->out_len - n);
+		c->out_len -= n;
+	}
+	if (!c->out_len && c->guest_fin && !c->host_shut) {
+		shutdown(c->fd, SHUT_WR);
+		c->host_shut = 1;
+	}
+	if (!c->out_len && c->guest_fin && c->fin_acked) {
+		tcp_free(c);
+		return -1;
+	}
+	/* A window that opens again: the guest may be waiting for it. */
+	if (c->out_len < before && (before >= WINDOW - MSS || !c->out_len || before - c->out_len >= 4 * MSS)) {
+		tcp_window(nat, c);
+		queue_tcp(nat, c->remote, c->rport, c->gport, c->snd_nxt, c->rcv_nxt, TH_ACK, NULL, 0);
+	}
+	return 0;
 }
 
 static void tcp_ack(struct nat *nat, struct tcp_conn *c)
@@ -351,6 +400,39 @@ static void tcp_open(struct nat *nat, uint16_t gport, uint32_t remote, uint16_t 
 		return;
 	}
 	set_nonblocking(c->fd);
+	/* Room to receive before the connection is made (its window scale is
+	 * chosen then): the console's sockets keep the 32 KB they start with
+	 * (host_nx.c), and a download had 32 KB in flight, 4.5 MB/s at 7 ms
+	 * from a server, where the Wi-Fi gives three times that.
+	 * GX_NET_RCVBUF=<KB>: another size; 0, the system's. */
+	{
+		static int kb = -1;
+		int bytes;
+
+		if (kb < 0) {
+			const char *e = getenv("GX_NET_RCVBUF");
+
+			kb = e ? atoi(e) : TCP_RCVBUF_KB;
+		}
+		bytes = kb << 10;
+		if (kb > 0 && setsockopt(c->fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)))
+			COMPLAIN("receive buffer of %d KB refused (error %d)\n", kb, errno);
+	}
+	/* And to send: they start with 16 KB (host_nx.c), 16 KB in flight, an
+	 * upload of 2.5 Mbit/s at 44 ms from a server. GX_NET_SNDBUF=<KB>. */
+	{
+		static int kb = -1;
+		int bytes;
+
+		if (kb < 0) {
+			const char *e = getenv("GX_NET_SNDBUF");
+
+			kb = e ? atoi(e) : TCP_SNDBUF_KB;
+		}
+		bytes = kb << 10;
+		if (kb > 0 && setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)))
+			COMPLAIN("send buffer of %d KB refused (error %d)\n", kb, errno);
+	}
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(rport);
 	sa.sin_addr.s_addr = htonl(remote == NAT_GATEWAY ? INADDR_LOOPBACK : remote);
@@ -380,6 +462,7 @@ static void tcp_input(struct nat *nat, uint32_t remote, const uint8_t *tcp, size
 	struct tcp_conn *c = tcp_find(nat, gport, remote, rport);
 	size_t data_len;
 
+	tcp_window(nat, c);
 	if (hdr < 20 || hdr > len)
 		return;
 	data_len = len - hdr;
@@ -439,26 +522,49 @@ static void tcp_input(struct nat *nat, uint32_t remote, const uint8_t *tcp, size
 		size_t taken = 0;
 
 		if (seq == c->rcv_nxt && data_len && !c->guest_fin) {
-			ssize_t n = send(c->fd, tcp + hdr, data_len, MSG_NOSIGNAL);
+			ssize_t n = 0;
+			size_t keep;
 
-			if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-				tcp_reset(nat, c);
-				return;
+			/* To the host at once if nothing waits before it; what
+			 * it does not take waits here, acked, as long as the
+			 * window we gave leaves room. Not acked (the guest
+			 * sends it again): only what goes past that. */
+			if (!c->out_len) {
+				n = send(c->fd, tcp + hdr, data_len, MSG_NOSIGNAL);
+				if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+					tcp_reset(nat, c);
+					return;
+				}
+				if (n < 0)
+					n = 0;
 			}
-			/* What the host does not take is not acked: the guest
-			 * will send it again. */
-			taken = n > 0 ? n : 0;
+			keep = data_len - n;
+			if (keep > WINDOW - c->out_len)
+				keep = WINDOW - c->out_len;
+			if (keep && !c->out)
+				c->out = malloc(WINDOW);
+			if (!c->out)
+				keep = 0;
+			if (keep) {
+				memcpy(c->out + c->out_len, tcp + hdr + n, keep);
+				c->out_len += keep;
+			}
+			taken = n + keep;
 			c->rcv_nxt += taken;
 		}
 		if ((flags & TH_FIN) && seq + data_len == c->rcv_nxt && taken == data_len &&
 		    !c->guest_fin) {
 			c->rcv_nxt++;
 			c->guest_fin = 1;
-			shutdown(c->fd, SHUT_WR);
+			if (!c->out_len) {
+				shutdown(c->fd, SHUT_WR);
+				c->host_shut = 1;
+			}
 		}
+		tcp_window(nat, c);
 		tcp_ack(nat, c);
 	}
-	if (c->guest_fin && c->fin_acked) {
+	if (c->guest_fin && c->fin_acked && !c->out_len) {
 		tcp_free(c);
 		return;
 	}
@@ -492,6 +598,10 @@ static void tcp_host_event(struct nat *nat, struct tcp_conn *c, int revents)
 			  NULL, 0);
 		return;
 	}
+	tcp_window(nat, c);
+	if (c->state == T_OPEN && c->out_len && (revents & (POLLOUT | POLLERR | POLLHUP)) &&
+	    tcp_flush(nat, c))
+		return;
 	if (c->state == T_OPEN && !c->host_eof && c->buf_len < TCP_BUFFER) {
 		ssize_t n = recv(c->fd, c->buf + c->buf_len, TCP_BUFFER - c->buf_len, 0);
 
@@ -543,6 +653,7 @@ static void tcp_timers(struct nat *nat, uint64_t now)
 	for (int i = 0; i < MAX_TCP; i++) {
 		struct tcp_conn *c = &nat->tcp[i];
 
+		tcp_window(nat, c);
 		if (c->state == T_CONNECTING && now - c->timer > CONNECT_MS) {
 			tcp_reset(nat, c);
 		} else if (c->state == T_SYNACK && now - c->timer > RETRANSMIT_MS) {
@@ -758,6 +869,8 @@ static int nat_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 }
 
 /* Waits for the host sockets and turns what they bring into frames. */
+void host_end_if_leaving(void) __attribute__((weak));
+
 static int nat_poll(struct lkl_netdev *nd)
 {
 	struct nat *nat = (struct nat *)nd;
@@ -795,6 +908,9 @@ static int nat_poll(struct lkl_netdev *nd)
 				       (c->state == T_OPEN && !c->host_eof &&
 					c->buf_len < TCP_BUFFER) ? POLLIN : 0;
 
+			if (c->state == T_OPEN && c->out_len)
+				events |= POLLOUT;
+
 			if (!events)
 				continue;
 			fds[n].fd = c->fd;
@@ -820,6 +936,10 @@ static int nat_poll(struct lkl_netdev *nd)
 		}
 
 		pthread_mutex_unlock(&nat->lock);
+		/* The program leaving to the loader (host_nx.c): this thread waits
+		 * in nothing that ends it, so it ends here, holding no lock. */
+		if (host_end_if_leaving)
+			host_end_if_leaving();
 		/* Short, in case the socket that wakes us does not: frames then
 		 * wait for the next look. */
 		ready = poll(nat->wake_fd >= 0 ? fds : fds + 1, nat->wake_fd >= 0 ? n : n - 1,

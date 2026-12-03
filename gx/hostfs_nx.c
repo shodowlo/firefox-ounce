@@ -3,7 +3,7 @@
  * host's half of hostfs (gx/lkl/hostfs), on Horizon's own file calls.
  *
  * The browser's profile and its downloads live as plain files in
- * sdmc:/switch/chromium-nx, where they can be seen and copied. The card's
+ * the folder of the program (paths.c), where they can be seen and copied. The card's
  * filesystem (FAT32 or exFAT, through Horizon) is not a Unix one, and what
  * Linux expects of it is made up here:
  *
@@ -28,8 +28,9 @@
 #include <string.h>
 #include "gx.h"
 
-#define LINKS_FILE "/switch/chromium-nx/.gx-links"
-#define TRASH_DIR "/switch/chromium-nx/.gx-trash"
+#include "paths.h"
+#define LINKS_FILE gx_sd_path(".gx-links")
+#define TRASH_DIR gx_sd_path(".gx-trash")
 #define PATH_LEN FS_MAX_PATH
 
 /* As in the kernel's fs/hostfs/hostfs.h. */
@@ -328,6 +329,14 @@ static void shut(struct hfile *h)
 	h->rbuf = h->wbuf = NULL;
 }
 
+/* Leaving to the Homebrew loader (host_nx.c): every file of the card let go,
+ * or the next program could not open them for writing. */
+void hostfs_close_all(void)
+{
+	for (struct hfile *h = hfiles; h; h = h->next)
+		shut(h);
+}
+
 static void make_room(void)
 {
 	while (open_files >= MAX_OPEN) {
@@ -427,7 +436,7 @@ static void bury(struct hfile *h)
 	static unsigned serial;
 	char grave[PATH_LEN];
 
-	snprintf(grave, sizeof(grave), TRASH_DIR "/%u-%u", (unsigned)armGetSystemTick(), serial++);
+	snprintf(grave, sizeof(grave), "%s/%u-%u", TRASH_DIR, (unsigned)armGetSystemTick(), serial++);
 	shut(h);
 	fsFsCreateDirectory(sd, TRASH_DIR);
 	if (R_SUCCEEDED(fsFsRenameFile(sd, h->path, grave)))
@@ -472,7 +481,7 @@ static int hfs_stat(const char *in, struct hostfs_stat *p, int fd)
 			 * owner's only: the browser makes its own there and stops
 			 * if they are anything else ("Temp directory mode is not
 			 * 700", ProcessSingleton). */
-			p->mode = L_S_IFDIR | (under(path, "/switch/chromium-nx/tmp") ? 0700 : 0755);
+			p->mode = L_S_IFDIR | (under(path, gx_sd_path("tmp")) ? 0700 : 0755);
 			p->size = 4096;
 			p->nlink = 2;
 		} else {
@@ -1115,7 +1124,7 @@ static void empty_trash(void)
 		return;
 	while (R_SUCCEEDED(fsDirRead(&dir, &got, 32, batch)) && got > 0)
 		for (s64 i = 0; i < got; i++) {
-			snprintf(path, sizeof(path), TRASH_DIR "/%s", batch[i].name);
+			snprintf(path, sizeof(path), "%s/%s", TRASH_DIR, batch[i].name);
 			fsFsDeleteFile(sd, path);
 		}
 	fsDirClose(&dir);

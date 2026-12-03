@@ -302,8 +302,11 @@ static void hibernate(struct gx_thread *self, struct gx_frame *f, struct waiter 
  */
 #define CLOCKS 12
 
-static int64_t clock_offset[CLOCKS];
-static int clock_known[CLOCKS];
+/* Also read by tramp.S (its fast clock_gettime). */
+int64_t gx_clock_offset[CLOCKS];
+#define clock_offset gx_clock_offset
+int gx_clock_known[CLOCKS];
+#define clock_known gx_clock_known
 
 static long fast_clock_gettime(long id, struct lkl_timespec *ts)
 {
@@ -1255,7 +1258,7 @@ static long do_execve(struct gx_frame *f, struct gx_thread *self)
 	{
 		static long need = -1;
 		long room = gmem_images_room(), this_need;
-		int utility = 0;
+		int utility = 0, gmplugin = 0;
 
 		if (need < 0) {
 			const char *e = getenv("GX_EXEC_ROOM_MB");
@@ -1268,7 +1271,15 @@ static long do_execve(struct gx_frame *f, struct gx_thread *self)
 		for (int k = 0; argv && argv[k] && k < 255; k++)
 			if (!strcmp(argv[k], "-sandboxingKind"))
 				utility = 1;
-		this_need = utility ? (300L << 20) : need;
+			else if (!strcmp(argv[k], "gmplugin"))
+				gmplugin = 1;   /* a media module's (EME): no JIT either */
+		this_need = utility || gmplugin ? (300L << 20) : need;
+		proc->maps_noted = gmplugin;
+		gmem_maps_note(proc - gx_procs, gmplugin);
+		if (gmplugin && getenv("GX_TRACE_GMP")) {   /* what a media module asks of the kernel (a trial) */
+			focus_pid = proc->pid;
+			focus_left = 60000;
+		}
 		if (room >= 0 && room < this_need) {
 			/* Which: Firefox says it last (tab, rdd, utility...). */
 			const char *what = "";
@@ -1313,6 +1324,7 @@ static long do_execve(struct gx_frame *f, struct gx_thread *self)
 		}
 		if (room >= 0)
 			host_log("gx: [%d] %ld MB left for code\n", proc->pid, room >> 20);
+		host_system_resource_log("a process starts");
 		/* A page's process (Firefox's last word: tab): the place of its
 		 * JIT's code kept now, before others' libraries take it. */
 		{
@@ -1600,6 +1612,25 @@ static long set_thread_priority(struct gx_thread *self, int tid, int policy, int
 
 int gx_no_priorities;
 
+struct maps_file {
+	int fd;
+	long at;
+};
+
+static void maps_line(void *arg, const char *text, int len)
+{
+	struct maps_file *mf = arg;
+
+	if (focus_left > 0 && (strstr(text, "widevine") || strstr(text, "[stack]") || mf->at == 0))
+		host_log("maps: %.*s", len, text);
+	if (lkl_sys_pwrite64(mf->fd, text, len, mf->at) == len)
+		mf->at += len;
+}
+
+/* mprotect, apart (calls, ns): to read and execute, to read and write, to
+ * other; and of the first, patch_traps()'s part; pages in all. */
+static uint64_t mp_calls[3], mp_ns[3], mp_trap_ns, mp_pages[3];
+
 static long dispatch(struct gx_frame *f, struct gx_thread *self)
 {
 	long nr = f->x[8];
@@ -1704,6 +1735,16 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			gmem_from_loader(-1);
 		}
 
+		{
+			static int big;
+
+			if (((ret < 0 && ret > -4096 && f->x[1] >= (1UL << 30)) ||
+			     (f->x[1] >= (32UL << 20) && (f->x[2] & 3))) && big < 60 && ++big)
+				host_log("gx: [%d %s] mmap of %lu MB (protection %d, flags %#x): %s, called from %#lx\n",
+					 self->proc ? self->proc->pid : 0, self->name,
+					 (unsigned long)(f->x[1] >> 20), (int)f->x[2], (int)f->x[3],
+					 ret < 0 && ret > -4096 ? "refused" : "made", (unsigned long)f->x30);
+		}
 		/* A program that is refused memory seldom says so before it
 		 * stops: the first few refusals are worth a line. (Not those of
 		 * hundreds of gigabytes of addresses: a browser tries sizes.) */
@@ -1721,10 +1762,29 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			 * Switch 2 a fault ends all of gx, the browser with it (a
 			 * new tab's renderer did). A process other than the first
 			 * ends here instead, as killed: the browser shows the tab
-			 * as crashed and goes on. */
-			if (self->proc && self->proc != &gx_procs[0])
+			 * as crashed and goes on. Not Firefox's: its 16 GB are
+			 * a sandbox's (RLBox, wasm2c) for a library, and one for
+			 * a sound (ogg) refused is that sound not heard, the
+			 * page going on; a library that must have its sandbox
+			 * stops by a fault, and that ends its process alone
+			 * (gx_guest_fault()). A game in a page (Subway Surfers)
+			 * decoding its sounds at once asked for an eighth
+			 * where a Switch 1 game lends 63 GB, and its tab ended. */
+			if (self->proc && self->proc != &gx_procs[0] && !gmem_firefox)
 				return do_kill(self, 129, 0, 0, 9);
 #endif
+		}
+		/* Which code asks for 8 GB or more of addresses: games lend
+		 * processes with 127 GB of them (Switch 2 games) or 63 GB
+		 * (Switch 1 games), where a tab's 16 GB were refused. */
+		{
+			static int huge;
+
+			if (f->x[1] >= (8UL << 30) && huge < 40 && ++huge)
+				host_log("gx: [%d %s] %lu GB of addresses (protection %d): %s, called from %#lx\n",
+					 self->proc ? self->proc->pid : 0, self->name,
+					 (unsigned long)(f->x[1] >> 30), (int)f->x[2],
+					 ret < 0 && ret > -4096 ? "refused" : "made", (unsigned long)f->x30);
 		}
 		/* Who holds the places: each reservation of gigabytes. */
 		if (gmem_keep_big_places && (ret >= 0 || ret <= -4096) && f->x[1] >= (1UL << 30) &&
@@ -1743,7 +1803,7 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 		return ret;
 	}
 	case 215:
-		if (gmem_keep_big_places && f->x[1] >= (1UL << 30)) {
+		if ((gmem_keep_big_places && f->x[1] >= (1UL << 30)) || f->x[1] >= (4UL << 30)) {
 			static int unmap_said;
 
 			if (unmap_said++ < 120)
@@ -1782,12 +1842,44 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 				host_log("gx: [%d %s] mprotect %#lx+%#lx prot %d\n", self->proc->pid, self->name,
 					 (unsigned long)f->x[0], (unsigned long)f->x[1], (int)f->x[2]);
 		}
-		if (f->x[2] & 4)
-			patch_traps(self, f->x[0], f->x[1]);
-		return gmem_mprotect(f->x[0], f->x[1], (int)f->x[2]);
+		{
+			uint64_t t0 = host_now_ns();
+
+			if (f->x[2] & 4)
+				patch_traps(self, f->x[0], f->x[1]);
+			__atomic_add_fetch(&mp_trap_ns, host_now_ns() - t0, __ATOMIC_RELAXED);
+		}
+		{
+			/* Refused, and the large ones (a module of WebAssembly, its
+			 * memory): what a page's "out of memory" was about. */
+			uint64_t mp_t0 = host_now_ns();
+			long ret = gmem_mprotect(f->x[0], f->x[1], (int)f->x[2]);
+			int mp_k = (f->x[2] & 7) == 5 ? 0 : (f->x[2] & 7) == 3 ? 1 : 2;
+
+			__atomic_add_fetch(&mp_calls[mp_k], 1, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&mp_ns[mp_k], host_now_ns() - mp_t0, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&mp_pages[mp_k], (f->x[1] + 4095) >> 12, __ATOMIC_RELAXED);
+			static int said, large;
+
+			if ((ret < 0 && said < 40 && ++said) ||
+			    (ret >= 0 && f->x[1] >= (32UL << 20) && large < 60 && ++large))
+				host_log("gx: [%d %s] mprotect of %lu KB (protection %d) %s: %ld\n",
+					 self->proc ? self->proc->pid : 0, self->name,
+					 (unsigned long)(f->x[1] >> 10), (int)f->x[2],
+					 ret < 0 ? "refused" : "made", ret);
+			return ret;
+		}
 	case 214:                          /* brk: the first process's alone */
 		return self->proc && self->proc != &gx_procs[0] ? 0 : gmem_brk(f->x[0]);
-	case 216: return -GX_ENOMEM;       /* mremap: glibc falls back to malloc+copy */
+	case 216: {                        /* mremap: glibc falls back to malloc+copy */
+		static int said;
+
+		if (f->x[2] >= (16UL << 20) && said < 40 && ++said)
+			host_log("gx: [%d %s] mremap of %lu KB to %lu KB refused\n",
+				 self->proc ? self->proc->pid : 0, self->name,
+				 (unsigned long)(f->x[1] >> 10), (unsigned long)(f->x[2] >> 10));
+		return -GX_ENOMEM;
+	}
 	case 233: return gmem_madvise(f->x[0], f->x[1], (int)f->x[2]);
 	case 232: {                        /* mincore */
 		/* The kernel has none without an MMU, and Chromium's memory
@@ -2041,6 +2133,14 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			if (mfd < 0)
 				return mfd;
 			lkl_sys_unlink(name);
+			/* A media module's process: all of them, as they are (it
+			 * reads there where its own code is). */
+			if (self->proc && self->proc->maps_noted) {
+				struct maps_file mf = { (int)mfd, 0 };
+
+				gmem_maps(self->proc - gx_procs, ss->lo, ss->hi, maps_line, &mf);
+				return mfd;
+			}
 			len = snprintf(line, sizeof(line),
 				       "%lx-%lx rw-p 00000000 00:00 0                          [stack]\n",
 				       (unsigned long)ss->lo, (unsigned long)ss->hi);
@@ -2277,6 +2377,10 @@ void gx_report_threads(void)
  */
 #define SYSCALL_KINDS 300
 static uint64_t kind_calls[SYSCALL_KINDS], kind_ns[SYSCALL_KINDS];
+/* mmap, apart: of files, and of anonymous memory (calls, ns). */
+static uint64_t mmap_file_calls, mmap_file_ns, mmap_anon_calls, mmap_anon_ns;
+/* Of files, by size: < 64 KB, < 1 MB, < 8 MB, larger (calls, ns). */
+static uint64_t mmap_size_calls[4], mmap_size_ns[4];
 
 void gx_report_syscall_cost(void)
 {
@@ -2315,6 +2419,46 @@ void gx_report_syscall_cost(void)
 			break;
 	}
 	host_log("%s\n", line);
+	{
+		static uint64_t fc, fn, ac, an;
+
+		host_log("gx: mmap in 10 s: of files %lu calls, %lu ms; anonymous %lu calls, %lu ms\n",
+			 (unsigned long)(mmap_file_calls - fc), (unsigned long)((mmap_file_ns - fn) / 1000000),
+			 (unsigned long)(mmap_anon_calls - ac), (unsigned long)((mmap_anon_ns - an) / 1000000));
+		fc = mmap_file_calls; fn = mmap_file_ns; ac = mmap_anon_calls; an = mmap_anon_ns;
+		{
+			static uint64_t sc[4], sn[4];
+
+			host_log("gx:   by size: <64K %lu, %lu ms; <1M %lu, %lu ms; <8M %lu, %lu ms; more %lu, %lu ms\n",
+				 (unsigned long)(mmap_size_calls[0] - sc[0]), (unsigned long)((mmap_size_ns[0] - sn[0]) / 1000000),
+				 (unsigned long)(mmap_size_calls[1] - sc[1]), (unsigned long)((mmap_size_ns[1] - sn[1]) / 1000000),
+				 (unsigned long)(mmap_size_calls[2] - sc[2]), (unsigned long)((mmap_size_ns[2] - sn[2]) / 1000000),
+				 (unsigned long)(mmap_size_calls[3] - sc[3]), (unsigned long)((mmap_size_ns[3] - sn[3]) / 1000000));
+			for (int i = 0; i < 4; i++) {
+				sc[i] = mmap_size_calls[i];
+				sn[i] = mmap_size_ns[i];
+			}
+		}
+		host_data_commit_report();
+		host_jit_report();
+		host_hostcall_report();
+		{
+			static uint64_t c[3], n[3], pg[3], tr;
+
+			host_log("gx: mprotect in 10 s: to rx %lu calls %lu pages %lu ms (traps %lu ms); to rw %lu calls %lu pages %lu ms; other %lu calls %lu ms\n",
+				 (unsigned long)(mp_calls[0] - c[0]), (unsigned long)(mp_pages[0] - pg[0]),
+				 (unsigned long)((mp_ns[0] - n[0]) / 1000000), (unsigned long)((mp_trap_ns - tr) / 1000000),
+				 (unsigned long)(mp_calls[1] - c[1]), (unsigned long)(mp_pages[1] - pg[1]),
+				 (unsigned long)((mp_ns[1] - n[1]) / 1000000),
+				 (unsigned long)(mp_calls[2] - c[2]), (unsigned long)((mp_ns[2] - n[2]) / 1000000));
+			for (int i = 0; i < 3; i++) {
+				c[i] = mp_calls[i];
+				n[i] = mp_ns[i];
+				pg[i] = mp_pages[i];
+			}
+			tr = mp_trap_ns;
+		}
+	}
 	/* And the most frequent, waiting or not. */
 	len = snprintf(line, sizeof(line), "gx: syscalls in 10 s (number: calls):");
 	for (int n = 0; n < 12; n++) {
@@ -2350,6 +2494,8 @@ static long gx_do_syscall_real(struct gx_frame *f)
 			 (unsigned long)f->x[0], (unsigned long)f->x[1], (unsigned long)f->x[2],
 			 (unsigned long)f->x[3], (unsigned long)f->x30);
 	}
+	if (focus_left > 0 && self->proc && self->proc->pid == focus_pid && f->x[8] == 56 && f->x[1])
+		host_log("[%d]   opens %.200s\n", self->tid, (const char *)f->x[1]);
 	for (int i = 0; i < 4; i++)
 		self->args[i] = f->x[i];
 	self->nr = f->x[8];
@@ -2373,6 +2519,16 @@ static long gx_do_syscall_real(struct gx_frame *f)
 	if (f->x[8] == 167 && f->x[0] == 15 /* prctl(PR_SET_NAME) */ && f->x[1]) {
 		strncpy(self->name, (const char *)f->x[1], sizeof(self->name) - 1);
 		self->name[sizeof(self->name) - 1] = 0;
+	}
+	/* prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, len, name): how a program
+	 * names its large reservations (Firefox's sandboxes of libraries). */
+	if (f->x[8] == 167 && f->x[0] == 0x53564d41 && f->x[1] == 0 && f->x[3] >= (1UL << 30) && f->x[4]) {
+		static int named;
+
+		if (named < 60 && ++named)
+			host_log("gx: [%d %s] %lu MB at %#lx named \"%.60s\"\n", self->proc ? self->proc->pid : 0,
+				 self->name, (unsigned long)(f->x[3] >> 20), (unsigned long)f->x[2],
+				 (const char *)f->x[4]);
 	}
 	__atomic_add_fetch(&syscall_count, 1, __ATOMIC_RELAXED);
 	{
@@ -2429,8 +2585,21 @@ static long gx_do_syscall_real(struct gx_frame *f)
 		if (self->proc && self->proc->killed && self->proc != &gx_procs[0])
 			do_exit_thread(self, 0);
 		if (nr < SYSCALL_KINDS) {
+			uint64_t took = host_now_ns() - t0;
+
 			__atomic_add_fetch(&kind_calls[nr], 1, __ATOMIC_RELAXED);
-			__atomic_add_fetch(&kind_ns[nr], host_now_ns() - t0, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&kind_ns[nr], took, __ATOMIC_RELAXED);
+			if (nr == 222 && (f->x[3] & 0x20)) {
+				__atomic_add_fetch(&mmap_anon_calls, 1, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&mmap_anon_ns, took, __ATOMIC_RELAXED);
+			} else if (nr == 222) {
+				int k = f->x[1] < (64UL << 10) ? 0 : f->x[1] < (1UL << 20) ? 1 : f->x[1] < (8UL << 20) ? 2 : 3;
+
+				__atomic_add_fetch(&mmap_file_calls, 1, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&mmap_file_ns, took, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&mmap_size_calls[k], 1, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&mmap_size_ns[k], took, __ATOMIC_RELAXED);
+			}
 		}
 	}
 	self->nr = -1;

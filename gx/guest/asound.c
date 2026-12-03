@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 /* The host's (hostlib.c makes them): frames are two samples of 16 bits, and
@@ -23,8 +24,14 @@
 long gx_audio_stream_open(long rate, long channels);            /* -1: none */
 long gx_audio_stream_write(long id, const void *frames, long count);   /* frames taken */
 long gx_audio_stream_queued(long id);                           /* frames not played yet */
+#define GX_AUDIO_RING_ONLY 1000   /* id + this: in the stream's ring only, not the system's */
 void gx_audio_stream_drop(long id);
 void gx_audio_stream_close(long id);
+/* The microphone (one reader): frames of two samples of 16 bits at 48 kHz. */
+long gx_audio_capture_open(long rate, long channels);           /* 0, or -1: none */
+long gx_audio_capture_avail(void);                              /* frames there */
+long gx_audio_capture_read(int16_t *frames, long count);        /* frames read */
+void gx_audio_capture_close(void);
 
 #define FORMAT_S16_LE 2
 #define FORMAT_FLOAT_LE 14
@@ -41,9 +48,41 @@ struct pcm {
 	 * 48 kHz here, a frame between two of the program's (resample()). */
 	double pos;
 	int16_t last[2];
+	int capture;            /* a stream that records (the microphone) */
+	int capturing;          /* gx_audio_capture_open() said yes */
+	double cpos;            /* where in the host's frames the next of the program's is */
+	/* A playing stream set up with a microphone (cubeb's duplex): its room
+	 * is what the microphone gave since (see snd_pcm_avail_update()). */
+	int paired;
+	unsigned long long pair_base, pair_written;   /* host frames: the microphone's then; written since */
 };
 
 #define HOST_RATE 48000
+
+/*
+ * The microphone's frames read so far (at 48 kHz), the capture streams open,
+ * and when the last was set up. cubeb (Firefox) runs a microphone and the
+ * playing stream set up with it as one: each time the microphone gives
+ * frames, as many go through the page to what plays, and the room the
+ * playing stream says it has besides is filled with silence. Room more than
+ * the microphone gave put silences in what played (a page playing back what
+ * it heard, robotic). That stream's room is what the microphone gave since
+ * it began, less what was written, and PAIR_START first: the chunks the
+ * system takes are then never short (a silence of 53 ms, once, at its start).
+ */
+static unsigned long long mic_frames;
+static int mic_streams;
+static unsigned long long mic_opened_ns;
+#define PAIR_START 2560
+#define PAIR_WITHIN_NS 200000000ULL
+
+static unsigned long long now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
 
 int snd_pcm_open(struct pcm **pcm, const char *name, int stream, int mode)
 {
@@ -51,23 +90,29 @@ int snd_pcm_open(struct pcm **pcm, const char *name, int stream, int mode)
 
 	(void)name;
 	(void)mode;
-	/* Playback only. Several at once (a page's WebAudio and its <audio>,
+	/* Playback (0), several at once (a page's WebAudio and its <audio>,
 	 * each a stream of Chromium's): the host mixes them. With one only,
-	 * the second was refused and played nothing. */
-	if (stream != 0)
+	 * the second was refused and played nothing. Capture (1): the
+	 * console's microphone, one stream. */
+	if (stream != 0 && stream != 1)
 		return -ENOENT;
 	p = calloc(1, sizeof(*p));
 	if (!p)
 		return -ENOMEM;
 	p->id = -1;
 	p->timer = -1;
+	p->capture = stream == 1;
 	*pcm = p;
 	return 0;
 }
 
 int snd_pcm_close(struct pcm *pcm)
 {
-	if (pcm->configured)
+	if (pcm->capturing) {
+		gx_audio_capture_close();
+		__atomic_sub_fetch(&mic_streams, 1, __ATOMIC_RELAXED);
+	}
+	else if (pcm->configured)
 		gx_audio_stream_close(pcm->id);
 	if (pcm->timer >= 0)
 		close(pcm->timer);
@@ -88,8 +133,22 @@ int snd_pcm_set_params(struct pcm *pcm, int format, int access, unsigned channel
 		return -EINVAL;
 	pcm->channels = channels;
 	pcm->format = format;
-	if (!pcm->configured && (pcm->id = gx_audio_stream_open(HOST_RATE, 2)) < 0)
-		return -EBUSY;
+	if (pcm->capture) {
+		if (!pcm->capturing && gx_audio_capture_open(HOST_RATE, 2) < 0)
+			return -EBUSY;
+		if (!pcm->capturing)
+			__atomic_add_fetch(&mic_streams, 1, __ATOMIC_RELAXED);
+		pcm->capturing = 1;
+		mic_opened_ns = now_ns();
+	} else {
+		if (!pcm->configured && (pcm->id = gx_audio_stream_open(HOST_RATE, 2)) < 0)
+			return -EBUSY;
+		/* Set up right after a microphone, at its rate: cubeb's pair. */
+		pcm->paired = rate == HOST_RATE && __atomic_load_n(&mic_streams, __ATOMIC_RELAXED) &&
+			      now_ns() - mic_opened_ns < PAIR_WITHIN_NS;
+		pcm->pair_base = __atomic_load_n(&mic_frames, __ATOMIC_RELAXED);
+		pcm->pair_written = 0;
+	}
 	pcm->configured = 1;
 	pcm->rate = rate;
 	pcm->buffer = (long)((uint64_t)latency_us * rate / 1000000);
@@ -114,14 +173,38 @@ static long to_program(const struct pcm *pcm, long host_frames)
 
 long snd_pcm_avail_update(struct pcm *pcm)
 {
-	long room = pcm->buffer - to_program(pcm, gx_audio_stream_queued(pcm->id));
+	long room;
+
+	/* Recording: what there is to read. */
+	if (pcm->capture)
+		return pcm->capturing ? to_program(pcm, gx_audio_capture_avail()) : 0;
+	/*
+	 * The room: what this stream's ring lacks for its buffer, which is at
+	 * least three of the system's chunks. The chunks the system has (shared,
+	 * 1024 frames each) counted besides, a buffer of 40 ms (Firefox's) had
+	 * room for 896 frames each 20 ms, 44800 a second for the 48000 played:
+	 * what played had holes (a voice heard robotic), and with a microphone
+	 * on, cubeb dropped some of what was heard. snd_pcm_delay() counts all.
+	 */
+	{
+		long buffer = pcm->buffer < to_program(pcm, 3072) ? to_program(pcm, 3072) : pcm->buffer;
+
+		room = buffer - to_program(pcm, gx_audio_stream_queued(pcm->id + GX_AUDIO_RING_ONLY));
+	}
+	if (pcm->paired && __atomic_load_n(&mic_streams, __ATOMIC_RELAXED)) {
+		long long credit = (long long)(__atomic_load_n(&mic_frames, __ATOMIC_RELAXED) - pcm->pair_base) +
+				   PAIR_START - (long long)pcm->pair_written;
+
+		if (credit < room)
+			room = (long)credit;
+	}
 
 	return room < 0 ? 0 : room;
 }
 
 int snd_pcm_delay(struct pcm *pcm, long *delay)
 {
-	*delay = to_program(pcm, gx_audio_stream_queued(pcm->id));
+	*delay = pcm->capture ? snd_pcm_avail_update(pcm) : to_program(pcm, gx_audio_stream_queued(pcm->id));
 	return 0;
 }
 
@@ -194,16 +277,71 @@ long snd_pcm_writei(struct pcm *pcm, const void *frames, unsigned long count)
 	}
 	if (done <= 0)
 		return -EAGAIN;
+	if (pcm->paired)
+		pcm->pair_written += (unsigned long long)done;   /* paired: at the host's rate */
 	pcm->running = 1;
 	return done;
 }
 
+/* One of the program's samples from one of the host's. */
+static void put_sample(const struct pcm *pcm, void *frames, unsigned long sample, int v)
+{
+	if (pcm->format == FORMAT_FLOAT_LE)
+		((float *)frames)[sample] = v / 32768.0f;
+	else
+		((int16_t *)frames)[sample] = (int16_t)v;
+}
+
+/*
+ * The microphone's frames, as the program wants them: its rate (the nearest
+ * of the host's 48 kHz frames for each of its own: enough for a voice), its
+ * samples, one channel (both sides together) or two, or more (the others
+ * silent).
+ */
 long snd_pcm_readi(struct pcm *pcm, void *frames, unsigned long count)
 {
-	(void)pcm;
-	(void)frames;
-	(void)count;
-	return -EBADFD;
+	int16_t host[1024 * 2];
+	double step;
+	long have, want, got;
+	unsigned long n = 0;
+
+	if (!pcm->capture || !pcm->capturing)
+		return -EBADFD;
+	step = (double)HOST_RATE / pcm->rate;
+	have = gx_audio_capture_avail();
+	/* The host's frames the count asked for take, as many as there are
+	 * and fit here. */
+	want = (long)(pcm->cpos + count * step);
+	if (want > have)
+		want = have;
+	if (want > 1024)
+		want = 1024;
+	if (want <= 0)
+		return -EAGAIN;
+	got = gx_audio_capture_read(host, want);
+	if (got <= 0)
+		return -EAGAIN;
+	__atomic_add_fetch(&mic_frames, (unsigned long long)got, __ATOMIC_RELAXED);
+	while (n < count && (long)pcm->cpos < got) {
+		const int16_t *f = host + (long)pcm->cpos * 2;
+		unsigned long at = n * pcm->channels;
+
+		if (pcm->channels == 1) {
+			put_sample(pcm, frames, at, (f[0] + f[1]) / 2);
+		} else {
+			put_sample(pcm, frames, at, f[0]);
+			put_sample(pcm, frames, at + 1, f[1]);
+			for (unsigned c = 2; c < pcm->channels; c++)
+				put_sample(pcm, frames, at + c, 0);
+		}
+		n++;
+		pcm->cpos += step;
+	}
+	pcm->cpos -= got;
+	if (pcm->cpos < 0)
+		pcm->cpos = 0;
+	pcm->running = 1;
+	return n ? (long)n : -EAGAIN;
 }
 
 int snd_pcm_state(struct pcm *pcm)
@@ -225,8 +363,15 @@ int snd_pcm_start(struct pcm *pcm)
 
 int snd_pcm_drop(struct pcm *pcm)
 {
-	if (pcm->configured)
+	if (pcm->capture) {
+		int16_t junk[1024 * 2];
+
+		/* What was recorded and not read goes. */
+		while (pcm->capturing && gx_audio_capture_read(junk, 1024) > 0)
+			;
+	} else if (pcm->configured) {
 		gx_audio_stream_drop(pcm->id);
+	}
 	pcm->running = 0;
 	return 0;
 }
@@ -316,7 +461,7 @@ int snd_pcm_poll_descriptors_revents(struct pcm *pcm, struct pollfd *fds, unsign
 	if (nfds >= 1 && (fds[0].revents & POLLIN) && pcm->timer >= 0 &&
 	    read(pcm->timer, &ticks, sizeof(ticks)) < 0)
 		ticks = 0;
-	*revents = pcm->configured && snd_pcm_avail_update(pcm) > 0 ? POLLOUT : 0;
+	*revents = pcm->configured && snd_pcm_avail_update(pcm) > 0 ? (pcm->capture ? POLLIN : POLLOUT) : 0;
 	return 0;
 }
 
@@ -396,7 +541,7 @@ const char *snd_strerror(int err)
 	return strerror(err < 0 ? -err : err);
 }
 
-/* One card, with one device on it that plays: "default", the name programs
+/* One card, with one device on it that plays and records: "default", the name programs
  * open when they have no reason to open another. */
 int snd_card_next(int *card)
 {
@@ -425,8 +570,9 @@ char *snd_device_name_get_hint(const void *hint, const char *id)
 		return strdup("default");
 	if (!strcmp(id, "DESC"))
 		return strdup("Console");
+	/* None: both, playing and recording (the microphone). */
 	if (!strcmp(id, "IOID"))
-		return strdup("Output");
+		return NULL;
 	return NULL;
 }
 

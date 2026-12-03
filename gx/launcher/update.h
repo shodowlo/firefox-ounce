@@ -6,17 +6,13 @@
 #define GX_UPDATE_H
 
 #include <stdint.h>
+#include "../paths.h"
 
 #define UPDATE_REPO "shodowlo/chromium-nx"
-#define UPDATE_IMAGE "firefox-full.ext4"
-/* A release has a program for each console, under its name on the card
- * (the image is the same for both): the Switch 1's keeps the name the
- * launchers before 0.2.0 look for. */
-#ifdef __SWITCH2__
-#define UPDATE_PROGRAM "chromium-nx2.nro"
-#else
-#define UPDATE_PROGRAM "chromium-nx.nro"
-#endif
+#define UPDATE_IMAGE GX_IMAGE
+/* The program's name in a release; on the card it may have another one
+ * (paths.h), which an update keeps. */
+#define UPDATE_PROGRAM GX_PROGRAM
 
 /* The image next to the program, against what a release has. */
 enum {

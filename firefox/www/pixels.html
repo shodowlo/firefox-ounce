@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Screen pixels</title>
+<style>
+body { background: #1c1b22; color: #fbfbfe; font: 22px sans-serif; margin: 20px; }
+canvas { display: block; margin: 10px 0; }
+</style></head>
+<body>
+<div id="info"></div>
+<p>Each band: lines 1, 2 and 3 screen pixels wide. Real 4K: the first band shows fine stripes up close; made from 1080p, it is flat grey.</p>
+<canvas id="c"></canvas>
+<script>
+const dpr = window.devicePixelRatio;
+document.getElementById('info').textContent =
+  'devicePixelRatio ' + dpr + ' | window ' + innerWidth + ' x ' + innerHeight +
+  ' | in screen pixels ' + Math.round(innerWidth * dpr) + ' x ' + Math.round(innerHeight * dpr) +
+  ' | screen ' + screen.width + ' x ' + screen.height;
+const c = document.getElementById('c');
+const cssW = innerWidth - 40, cssH = 420;
+c.style.width = cssW + 'px'; c.style.height = cssH + 'px';
+c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr);
+const g = c.getContext('2d');
+g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+const band = Math.floor(c.height / 3);
+for (let k = 0; k < 3; k++) {
+  const w = k + 1;
+  g.fillStyle = '#fff';
+  for (let x = 0; x < c.width; x += 2 * w) g.fillRect(x, k * band + 4, w, band - 8);
+}
+</script>
+</body></html>

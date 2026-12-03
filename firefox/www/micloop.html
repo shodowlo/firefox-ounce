@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Microphone loop</title>
+<style>
+body { background: #1c1b22; color: #fbfbfe; font: 28px sans-serif; text-align: center; margin-top: 10px; }
+button { font: 30px sans-serif; padding: 10px 24px; margin: 8px; width: 900px; }
+#what { margin-top: 30px; }
+</style></head>
+<body>
+<p>Record 5 seconds, then hear them</p>
+<button id="raw">1. Without Firefox's processing</button><br>
+<button id="std">2. With Firefox's processing (echo, noise, gain)</button><br>
+<button id="rec">3. MediaRecorder, then an audio element (as mic-test.com)</button><br>
+<button id="live">4. Live: the microphone to the speaker, 5 s</button>
+<p id="what">-</p>
+<script>
+const say = t => { document.getElementById('what').textContent = t; console.log('micloop: ' + t); };
+async function loop(processing) {
+  try {
+    const c = { echoCancellation: processing, noiseSuppression: processing, autoGainControl: processing };
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: c });
+    const ctx = new AudioContext();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(proc);
+    proc.connect(ctx.destination);
+    say('recording ' + (processing ? 'WITH' : 'WITHOUT') + ' processing: speak');
+    await new Promise(r => setTimeout(r, 5000));
+    src.disconnect(); proc.disconnect();
+    stream.getTracks().forEach(t => t.stop());
+    const n = chunks.reduce((a, b) => a + b.length, 0);
+    const buf = ctx.createBuffer(1, n, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let o = 0;
+    for (const ch of chunks) { data.set(ch, o); o += ch.length; }
+    let zeros = 0, runs = 0, run = 0;
+    for (let i = 0; i < n; i++) {
+      if (data[i] === 0) { zeros++; if (++run === 32) runs++; } else run = 0;
+    }
+    const wav = new DataView(new ArrayBuffer(44 + n * 2));
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) wav.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); wav.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+    wav.setUint32(16, 16, true); wav.setUint16(20, 1, true); wav.setUint16(22, 1, true);
+    wav.setUint32(24, ctx.sampleRate, true); wav.setUint32(28, ctx.sampleRate * 2, true);
+    wav.setUint16(32, 2, true); wav.setUint16(34, 16, true); str(36, 'data'); wav.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) wav.setInt16(44 + i * 2, Math.max(-1, Math.min(1, data[i])) * 32767, true);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+    a.download = 'micloop-' + (processing ? 'with' : 'without') + '.wav';
+    document.body.appendChild(a); a.click();
+    console.log('micloop: ' + n + ' samples, ' + zeros + ' zero, ' + runs + ' silent runs, chunks ' + chunks.length);
+    say('playing ' + (n / ctx.sampleRate).toFixed(1) + ' s (' + ctx.sampleRate + ' Hz), ' + runs + ' silent runs');
+    const play = ctx.createBufferSource();
+    play.buffer = buf;
+    play.connect(ctx.destination);
+    play.onended = () => { say('done (' + (processing ? 'with' : 'without') + ' processing)'); ctx.close(); };
+    play.start();
+  } catch (e) {
+    say('refused: ' + e.name + ' ' + e.message);
+  }
+}
+async function rec() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const r = new MediaRecorder(stream);
+    const parts = [];
+    r.ondataavailable = e => parts.push(e.data);
+    const done = new Promise(res => r.onstop = res);
+    r.start();
+    say('MediaRecorder: speak (' + r.mimeType + ')');
+    await new Promise(res => setTimeout(res, 5000));
+    r.stop();
+    await done;
+    stream.getTracks().forEach(t => t.stop());
+    const a = new Audio(URL.createObjectURL(new Blob(parts, { type: r.mimeType })));
+    a.onended = () => say('done (MediaRecorder)');
+    say('playing with an audio element');
+    await a.play();
+  } catch (e) {
+    say('refused: ' + e.name + ' ' + e.message);
+  }
+}
+async function live() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new AudioContext();
+    ctx.createMediaStreamSource(stream).connect(ctx.destination);
+    say('live: speak (an echo may build up)');
+    await new Promise(res => setTimeout(res, 5000));
+    stream.getTracks().forEach(t => t.stop());
+    ctx.close();
+    say('done (live)');
+  } catch (e) {
+    say('refused: ' + e.name + ' ' + e.message);
+  }
+}
+document.getElementById('rec').onclick = rec;
+document.getElementById('live').onclick = live;
+document.getElementById('raw').onclick = () => loop(false);
+document.getElementById('std').onclick = () => loop(true);
+</script>
+</body></html>

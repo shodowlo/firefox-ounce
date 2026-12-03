@@ -34,9 +34,13 @@ void wl_surface_size(uint32_t surface, int width, int height);
 /* Where the window has the address of the page, for the keyboard to come up
  * when it is touched or asked for: chromium-shell's if this is not called. */
 void wl_address_bar(int left, int top, int right, int bottom);
+/* 1: the output's size said in pixels, not the window's units (Firefox). */
+extern int wl_output_pixels;
 
 /* Whether the window has asked to fill the screen and not undone it. */
 int wl_full_screen(void);
+/* Whether there is a window. */
+int wl_has_window(void);
 
 /* Where the mouse pointer is; 0 if it has not come onto the window. */
 int wl_pointer_at(int *x, int *y);

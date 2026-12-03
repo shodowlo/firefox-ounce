@@ -24,6 +24,7 @@
 
 #define SOCKET_PATH "/run/wayland-0"
 #define KEYMAP_PATH "/usr/share/gx/keymap.xkb"
+#define KEYMAPS_PATH "/usr/share/gx/keymap-%s.xkb"   /* the other layouts (CDP_KEYMAP) */
 #define MAX_OBJECTS 4096
 #define MAX_POOLS 64
 #define MAX_CALLBACKS 16
@@ -98,6 +99,7 @@ struct object {
 	int32_t offset, width, height, stride;
 	uint8_t attached, configured;
 	uint8_t full_screen;   /* wl_surface of a window: asked for and not undone */
+	uint8_t child;         /* wl_surface of a window: it said whose it is (a dialog) */
 	/* wl_region: has an area. wl_surface: its input region is empty, what
 	 * is touched there is what is under it (Firefox's subsurface, which
 	 * holds its whole window's picture, has GTK's window take the input). */
@@ -117,6 +119,7 @@ static struct pool pools[MAX_POOLS];
 static int client = -1;
 static uint32_t serial = 1;
 static uint32_t main_surface, output_id, touch_id, pointer_id, pointer_inside;
+static void output_mode(uint32_t id);
 /* What the pointer is on (the window or a popup), where that is on the screen,
  * and the buttons held, during which it stays there. */
 static uint32_t pointer_surface;
@@ -172,6 +175,7 @@ static int portrait, portrait_wanted;
  * protocols that say it are only offered then. */
 static int scale_wanted = 120, scalable;
 static int has_keymap;
+static char keymap_code[16] = "us";   /* the layout sent (CDP_KEYMAP) */
 /* The client's clipboard: the wl_data_source it last set as the selection,
  * the kind of text it offers (0: none), and a count of the times it changed. */
 static uint32_t selection, selection_changes;
@@ -733,11 +737,19 @@ static void commit(uint32_t id)
 			p->xdg = surface->xdg;
 			p->centered = 1;
 		}
-		event(surface->toplevel, 0, "iia", 0, 0, active, 1);
+		/* Not of another window: a window of the browser's, not a
+		 * dialog. It is the screen, as the first one is. */
+		if (!surface->child) {
+			static const uint32_t whole[] = { 1, 4 };
+
+			event(surface->toplevel, 0, "iia", wl_width, wl_height, whole, 2);
+		} else {
+			event(surface->toplevel, 0, "iia", 0, 0, active, 1);
+		}
 		event(surface->xdg, 0, "u", serial++);
 		if (output_id)
 			event(id, 0, "u", output_id);
-		host_log("gx: wayland: a second window, shown as a dialog\n");
+		host_log("gx: wayland: a second window, %s\n", surface->child ? "shown as a dialog" : "the size of the screen");
 		window_focus(id);
 	} else if (surface->toplevel && !surface->configured) {
 		surface->configured = 1;
@@ -810,14 +822,25 @@ static void set_focus(uint32_t target, int from_is_gone)
 	if (target == focus_surface || !main_surface || main_surface >= MAX_OBJECTS || to >= MAX_OBJECTS)
 		return;
 	if (focus_surface && !from_is_gone && focus_surface < MAX_OBJECTS && objects[focus_surface].toplevel) {
-		event(objects[focus_surface].toplevel, 0, "iia", 0, 0, none, 0);
+		static const uint32_t maximized[] = { 1 };
+
+		if (objects[focus_surface].child)
+			event(objects[focus_surface].toplevel, 0, "iia", 0, 0, none, 0);
+		else
+			event(objects[focus_surface].toplevel, 0, "iia", wl_width, wl_height, maximized, 1);
 		event(objects[focus_surface].xdg, 0, "u", serial++);
 	}
 	focus_surface = target;
 	if (objects[main_surface].configured)
 		configure_window(&objects[main_surface]);
 	if (target && objects[target].toplevel) {
-		event(objects[target].toplevel, 0, "iia", 0, 0, active, 1);
+		static const uint32_t whole[] = { 1, 4 };
+
+		/* A dialog the size it wants, a window the screen's. */
+		if (objects[target].child)
+			event(objects[target].toplevel, 0, "iia", 0, 0, active, 1);
+		else
+			event(objects[target].toplevel, 0, "iia", wl_width, wl_height, whole, 2);
 		event(objects[target].xdg, 0, "u", serial++);
 	}
 	if (!keyboard_id || !keyboard_inside)
@@ -880,6 +903,7 @@ static void frame_tick(uint64_t now)
 #define CLOSE_NS 8000000000ULL
 
 static uint64_t closing_since;
+static int toplevels;   /* windows there are, dialogs too */
 
 /* ---------- requests, from the client ---------- */
 
@@ -920,13 +944,62 @@ static void bind_global(const uint32_t *w)
 	case T_OUTPUT:
 		output_id = id;
 		event(id, 0, "iiiiissi", 0, 0, 137, 77, 0, "gx", "screen", 0);
-		/* In the window's units: the client has wl_scale from wp_fractional_scale_v1. */
-		event(id, 1, "uiii", 3, wl_width, wl_height, 60000);
+		output_mode(id);
 		if (version >= 2) {
 			event(id, 3, "i", 1);   /* scale */
 			event(id, 2, "");       /* done */
 		}
 		break;
+	}
+}
+
+/*
+ * The output's mode: in the window's units for Chromium (it has wl_scale from
+ * wp_fractional_scale_v1), in pixels for another client (wl_output_pixels,
+ * host_nx.c): Firefox took the units for pixels and divided them by the
+ * scale, and told pages a screen of 853 x 480 (427 x 240 in 4K), for which
+ * a site chose its smaller pictures and videos.
+ */
+int wl_output_pixels;
+
+static void output_mode(uint32_t id)
+{
+	int w = wl_width, h = wl_height;
+
+	if (wl_output_pixels) {
+		w = (int)(wl_width * wl_scale + 0.5f);
+		h = (int)(wl_height * wl_scale + 0.5f);
+	}
+	event(id, 1, "uiii", 3, w, h, 60000);
+}
+
+/*
+ * The key map, to a wl_keyboard: a file of the guest's (a standard one, put
+ * there when its root was made), the US one or the French one (AZERTY);
+ * without it, a key map of format 0, "none", and no keys. Sent again to
+ * every keyboard when the layout changes (CDP_KEYMAP).
+ */
+static void send_keymap(uint32_t id)
+{
+	char path[64];
+	int map;
+	struct lkl_stat st;
+
+	snprintf(path, sizeof(path), KEYMAPS_PATH, keymap_code);
+	map = lkl_sys_open(strcmp(keymap_code, "us") ? path : KEYMAP_PATH, LKL_O_RDONLY, 0);
+	if (map < 0)
+		map = lkl_sys_open(KEYMAP_PATH, LKL_O_RDONLY, 0);
+	has_keymap = map >= 0 && !lkl_sys_fstat(map, &st) && st.st_size > 0;
+	if (!has_keymap) {
+		if (map >= 0)
+			lkl_sys_close(map);
+		map = lkl_sys_open("/dev/null", LKL_O_RDONLY, 0);
+	}
+	if (map >= 0) {
+		flush();
+		event(id, 0, "uu", has_keymap ? 1 : 0, has_keymap ? (uint32_t)st.st_size : 0);
+		flush_with_fd(map);
+		lkl_sys_close(map);
 	}
 }
 
@@ -1061,29 +1134,12 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			if (pointer_count < MAX_TOUCHES)
 				pointer_ids[pointer_count++] = w[0];
 		} else if (opcode == 1) {
-			/* The key map is a file of the guest's (a standard one,
-			 * put there when its root was made); without it, a key
-			 * map of format 0, "none", and no keys. */
-			int map = lkl_sys_open(KEYMAP_PATH, LKL_O_RDONLY, 0);
-			struct lkl_stat st;
-
 			create(w[0], T_KEYBOARD, o->version);
 			keyboard_id = w[0];
 			keyboard_inside = 0;
 			if (keyboard_count < MAX_TOUCHES)
 				keyboard_ids[keyboard_count++] = w[0];
-			has_keymap = map >= 0 && !lkl_sys_fstat(map, &st) && st.st_size > 0;
-			if (!has_keymap) {
-				if (map >= 0)
-					lkl_sys_close(map);
-				map = lkl_sys_open("/dev/null", LKL_O_RDONLY, 0);
-			}
-			if (map >= 0) {
-				flush();
-				event(w[0], 0, "uu", has_keymap ? 1 : 0, has_keymap ? (uint32_t)st.st_size : 0);
-				flush_with_fd(map);
-				lkl_sys_close(map);
-			}
+			send_keymap(w[0]);
 			if (has_keymap && o->version >= 4)
 				event(w[0], 5, "ii", 0, 0);   /* repeat_info: we do the repeating */
 			keyboard_focus();
@@ -1117,6 +1173,7 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			create(w[0], T_TOPLEVEL, o->version)->surface = o->surface;
 			if (o->surface < MAX_OBJECTS)
 				objects[o->surface].toplevel = w[0];
+			toplevels++;
 		} else if (opcode == 2) {     /* get_popup(new id, parent, positioner) */
 			struct object *parent = &objects[w[1] < MAX_OBJECTS ? w[1] : 0];
 			struct popup *above = popup_of(parent->surface), *p = NULL;
@@ -1221,6 +1278,11 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			if (popup_of(o->surface) && popup_of(o->surface)->id == id)
 				popup_gone(popup_of(o->surface));
 			delete_id(id);
+			if (toplevels > 0)
+				toplevels--;
+		} else if (opcode == 1) {     /* set_parent */
+			if (o->surface < MAX_OBJECTS)
+				objects[o->surface].child = w[0] != 0;
 		} else if (opcode >= 9 && opcode <= 12 && o->surface < MAX_OBJECTS &&
 			   objects[o->surface].configured) {
 			/* set and unset maximized, set and unset full-screen: it
@@ -1547,6 +1609,11 @@ static void pointer_frame(void)
 		event(pointer_id, 5, "");
 }
 
+int wl_has_window(void)
+{
+	return main_surface && main_surface < MAX_OBJECTS;
+}
+
 int wl_full_screen(void)
 {
 	return main_surface < MAX_OBJECTS && objects[main_surface].full_screen;
@@ -1584,7 +1651,26 @@ static void type_text(const char *text, uint32_t ms)
 	 * with shift, in the order of their numbers from 2 on. */
 	static const char plain[] = "1234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./";
 	static const char shifted[] = "!@#$%^&*()_+\0\0QWERTYUIOP{}\0\0ASDFGHJKL:\"~\0|ZXCVBNM<>?";
+	char layout[sizeof(keymap_code)];
 
+	/* A field that takes the keys (text-input-v3): the text itself, as
+	 * the console's keyboard gave it, whatever the layout, accents too. */
+	if (field.enabled && field.id && field.id < MAX_OBJECTS && objects[field.id].type == T_TEXT_INPUT) {
+		event(field.id, 3, "s", text);           /* commit_string */
+		event(field.id, 5, "u", field.commits);  /* done */
+		flush();
+		return;
+	}
+	/* Otherwise keys of a US keyboard: under that layout while they are
+	 * typed (under AZERTY, the console keyboard's "+" came out as another
+	 * character), the user's after. */
+	snprintf(layout, sizeof(layout), "%s", keymap_code);
+	if (strcmp(layout, "us")) {
+		strcpy(keymap_code, "us");
+		for (int i = 0; i < keyboard_count; i++)
+			if (keyboard_ids[i] < MAX_OBJECTS && objects[keyboard_ids[i]].type == T_KEYBOARD)
+				send_keymap(keyboard_ids[i]);
+	}
 	for (; *text; text++) {
 		if (*text == ' ') {
 			press_key(57, 0, ms);
@@ -1596,6 +1682,12 @@ static void type_text(const char *text, uint32_t ms)
 				break;
 			}
 		}
+	}
+	if (strcmp(layout, "us")) {
+		strcpy(keymap_code, layout);
+		for (int i = 0; i < keyboard_count; i++)
+			if (keyboard_ids[i] < MAX_OBJECTS && objects[keyboard_ids[i]].type == T_KEYBOARD)
+				send_keymap(keyboard_ids[i]);
 	}
 }
 
@@ -1676,6 +1768,11 @@ static void rescale(void)
 	for (uint32_t id = 1; id < MAX_OBJECTS; id++)
 		if (objects[id].type == T_FRACTION)
 			event(id, 0, "u", (uint32_t)scale);   /* preferred_scale */
+	if (wl_output_pixels && output_id && output_id < MAX_OBJECTS && objects[output_id].type == T_OUTPUT) {
+		output_mode(output_id);
+		if (objects[output_id].version >= 2)
+			event(output_id, 2, "");   /* done */
+	}
 	/* What the window is asked to be is where the client takes it up. */
 	if (main_surface < MAX_OBJECTS && objects[main_surface].configured)
 		configure_window(&objects[main_surface]);
@@ -1705,7 +1802,7 @@ static void turn(void)
 	wl_height = portrait ? base_width : base_height;
 	address_right += wl_width - was_width;
 	if (output_id && output_id < MAX_OBJECTS && objects[output_id].type == T_OUTPUT) {
-		event(output_id, 1, "uiii", 3, wl_width, wl_height, 60000);
+		output_mode(output_id);
 		if (objects[output_id].version >= 2)
 			event(output_id, 2, "");   /* done */
 	}
@@ -1741,6 +1838,18 @@ static void input(const struct cdp_input *in, uint32_t ms)
 	 * touch. */
 	static int popup_touch;
 
+	/* The layout, even before the window: the keyboards made after are
+	 * sent it. */
+	if (in->type == CDP_KEYMAP) {
+		if (in->text[0] && strlen(in->text) < sizeof(keymap_code) && strcmp(keymap_code, in->text)) {
+			strcpy(keymap_code, in->text);
+			for (int i = 0; i < keyboard_count; i++)
+				if (keyboard_ids[i] < MAX_OBJECTS && objects[keyboard_ids[i]].type == T_KEYBOARD)
+					send_keymap(keyboard_ids[i]);
+			host_log("gx: wayland: the keyboard's layout is %s\n", keymap_code);
+		}
+		return;
+	}
 	if (!main_surface)
 		return;
 	if (in->type == CDP_TOUCH_DOWN && f == 0)
@@ -1909,8 +2018,10 @@ static void input(const struct cdp_input *in, uint32_t ms)
 			/* Shift, Control, Alt and the logo key: the client is
 			 * told which are held (the masks of the US key map). */
 			static uint32_t held;
+			/* AltGr in the maps but the US one is the third level (Mod5). */
 			uint32_t key = (uint32_t)in->x, mask = key == 42 || key == 54 ? 1 : key == 29 || key == 97 ? 4 :
-				key == 56 || key == 100 ? 8 : key == 125 || key == 126 ? 64 : 0;
+				key == 100 && strcmp(keymap_code, "us") ? 128 : key == 56 || key == 100 ? 8 :
+				key == 125 || key == 126 ? 64 : 0;
 
 			event(keyboard_id, 3, "uuuu", serial++, ms, key, in->type == CDP_KEY_DOWN);
 			if (mask) {
@@ -2426,6 +2537,23 @@ again:
 			closing_since = now ? now : 1;
 			if (window->toplevel)
 				event(window->toplevel, 1, "");   /* xdg_toplevel.close */
+		}
+		/* Its last window was closed (the cross): as if it had been asked
+		 * to leave. It ends by itself, or is ended: there would be nothing
+		 * on the screen. Not at once: one window may follow another. */
+		{
+			static uint64_t none_since;
+			static int had;
+
+			had |= toplevels > 0 && main_surface;
+			if (!had || toplevels > 0)
+				none_since = 0;
+			else if (!none_since)
+				none_since = now;
+			else if (!closing_since && now - none_since > 2500000000ULL) {
+				host_log("gx: wayland: the last window is closed: leaving\n");
+				closing_since = now;
+			}
 		}
 		if (closing_since && now - closing_since > CLOSE_NS) {
 			host_log("gx: wayland: the client did not close by itself\n");

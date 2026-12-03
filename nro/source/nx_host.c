@@ -208,6 +208,70 @@ static void nx_mutex_unlock(struct lkl_mutex *mx)
 
 /* ---------- threads ---------- */
 
+/*
+ * gx: every thread made here, for leaving to the Homebrew loader (host_nx.c,
+ * loader_exit()): once they have all ended, their stacks (mapped in the
+ * stack region from the heap) are given back by threadClose(). owned: the
+ * Thread was malloc()ed here (not a timer's).
+ */
+#define NX_THREADS_MAX 1024
+static struct {
+	Thread *volatile t;
+	int owned;
+} nx_threads[NX_THREADS_MAX];
+
+static void nx_thread_add(Thread *t, int owned)
+{
+	for (int i = 0; i < NX_THREADS_MAX; i++) {
+		Thread *expected = NULL;
+
+		if (__atomic_compare_exchange_n(&nx_threads[i].t, &expected, t, 0, __ATOMIC_SEQ_CST,
+						__ATOMIC_SEQ_CST)) {
+			nx_threads[i].owned = owned;
+			return;
+		}
+	}
+}
+
+static void nx_thread_del(Thread *t)
+{
+	for (int i = 0; i < NX_THREADS_MAX; i++)
+		if (nx_threads[i].t == t)
+			__atomic_store_n(&nx_threads[i].t, NULL, __ATOMIC_SEQ_CST);
+}
+
+void gx_thread_unlink(Thread *t) __attribute__((weak));
+
+/* The handles of the threads made here, those still there; with close, the
+ * ones that ended are closed and forgotten. How many have not ended. */
+int nx_threads_sweep(int close, Handle *handles, int max, int *count)
+{
+	int alive = 0;
+
+	*count = 0;
+	for (int i = 0; i < NX_THREADS_MAX; i++) {
+		Thread *t = nx_threads[i].t;
+
+		if (!t)
+			continue;
+		if (R_FAILED(waitSingleHandle(t->handle, 0))) {
+			alive++;
+			if (*count < max)
+				handles[(*count)++] = t->handle;
+			continue;
+		}
+		if (close) {
+			nx_threads[i].t = NULL;
+			if (gx_thread_unlink)
+				gx_thread_unlink(t);   /* ended without threadExit() */
+			threadClose(t);
+			if (nx_threads[i].owned)
+				free(t);
+		}
+	}
+	return alive;
+}
+
 static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 {
 	Thread *t = malloc(sizeof(*t));
@@ -232,9 +296,11 @@ static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 		free(t);
 		return 0;
 	}
+	nx_thread_add(t, 1);
 	rc = threadStart(t);
 	if (R_FAILED(rc)) {
 		oplog("thread_start FAIL rc", (void *)(uintptr_t)rc);
+		nx_thread_del(t);
 		threadClose(t);
 		free(t);
 		return 0;
@@ -268,6 +334,7 @@ static int nx_thread_join(lkl_thread_t tid)
 	oplog("thread_join>", t);
 	if (R_FAILED(threadWaitForExit(t)))
 		return -1;
+	nx_thread_del(t);
 	threadClose(t);
 	free(t);
 	oplog("thread_join<", t);
@@ -432,7 +499,9 @@ static void *nx_timer_alloc(void (*fn)(void))
 	/* gx: told of the thread, for its reports of who is where. */
 	if (gx_know_thread)
 		gx_know_thread(t->thread.handle, "timer");
+	nx_thread_add(&t->thread, 0);
 	if (R_FAILED(threadStart(&t->thread))) {
+		nx_thread_del(&t->thread);
 		threadClose(&t->thread);
 		free(t);
 		return NULL;

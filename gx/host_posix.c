@@ -681,6 +681,12 @@ static void gx_audio_stream_close(long id)
 	gx_audio_close();
 }
 
+/* No microphone on the PC. */
+static long gx_audio_capture_open(long rate, long channels) { (void)rate; (void)channels; return -1; }
+static long gx_audio_capture_avail(void) { return 0; }
+static long gx_audio_capture_read(int16_t *frames, long count) { (void)frames; (void)count; return 0; }
+static void gx_audio_capture_close(void) { }
+
 static void *audio_symbol(const char *name)
 {
 	static const struct {
@@ -693,6 +699,8 @@ static void *audio_symbol(const char *name)
 		{ "gx_audio_stream_open", gx_audio_stream_open }, { "gx_audio_stream_write", gx_audio_stream_write },
 		{ "gx_audio_stream_queued", gx_audio_stream_queued }, { "gx_audio_stream_drop", gx_audio_stream_drop },
 		{ "gx_audio_stream_close", gx_audio_stream_close },
+		{ "gx_audio_capture_open", gx_audio_capture_open }, { "gx_audio_capture_avail", gx_audio_capture_avail },
+		{ "gx_audio_capture_read", gx_audio_capture_read }, { "gx_audio_capture_close", gx_audio_capture_close },
 	};
 
 	for (size_t i = 0; i < sizeof(ours) / sizeof(ours[0]); i++)
@@ -706,6 +714,12 @@ volatile int gx_hostcall_tracing;
 void gx_hostcall_trace(void *fn)
 {
 	(void)fn;
+}
+
+void gx_hostcall_count(void *fn, unsigned long guest_tp)
+{
+	(void)fn;
+	(void)guest_tp;
 }
 
 void *host_symbol(const char *name)
@@ -1472,4 +1486,22 @@ int main(int argc, char **argv)
 void host_sync_cores(void)
 {
 	__sync_synchronize();
+}
+
+/* What the Switch 2 logs of its memory (host_nx.c): nothing here. */
+void host_data_commit_report(void)
+{
+}
+
+void host_jit_report(void)
+{
+}
+
+void host_hostcall_report(void)
+{
+}
+
+void host_system_resource_log(const char *when)
+{
+	(void)when;
 }

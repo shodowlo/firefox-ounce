@@ -218,6 +218,9 @@ int gx_exec_in(struct gx_proc *proc, struct gx_thread *self, const char *path, i
 			light |= !strcmp(argv[i], "--type=utility");
 		gmem_owner_light((int)(proc - gx_procs), light);
 	}
+	/* Firefox: what a refusal costs differs (gsys.c, 16 GB). */
+	if (strstr(path, "firefox"))
+		gmem_firefox = 1;
 	if (gx_trace || proc != &gx_procs[0]) {
 		/* What a browser's process is for, from its arguments. */
 		char kind[160] = "";

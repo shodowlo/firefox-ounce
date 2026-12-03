@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Microphone</title>
+<style>
+body { background: #1c1b22; color: #fbfbfe; font: 28px sans-serif; text-align: center; margin-top: 60px; }
+button { font: 32px sans-serif; padding: 16px 40px; }
+#bar { width: 900px; height: 60px; margin: 30px auto; background: #333; }
+#fill { height: 100%; width: 0; background: #2ac3a2; }
+#num { font-size: 64px; }
+</style></head>
+<body>
+<p>Microphone test (getUserMedia)</p>
+<button id="go">Start the microphone</button>
+<div id="bar"><div id="fill"></div></div>
+<div id="num">-</div>
+<p id="what"></p>
+<script>
+const say = t => { document.getElementById('what').textContent = t; console.log('mic: ' + t); };
+document.getElementById('go').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const track = stream.getAudioTracks()[0];
+    say('on: ' + track.label + ' ' + JSON.stringify(track.getSettings()));
+    const ctx = new AudioContext();
+    const src = ctx.createMediaStreamSource(stream);
+    const an = ctx.createAnalyser();
+    an.fftSize = 2048;
+    src.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    let peak = 0, last = 0;
+    const tick = () => {
+      an.getFloatTimeDomainData(buf);
+      let s = 0;
+      for (const v of buf) s += v * v;
+      const rms = Math.sqrt(s / buf.length);
+      peak = Math.max(peak, rms);
+      document.getElementById('fill').style.width = Math.min(100, rms * 400) + '%';
+      document.getElementById('num').textContent = (rms * 1000).toFixed(0) + '  (peak ' + (peak * 1000).toFixed(0) + ')';
+      const now = performance.now();
+      if (now - last > 1000) { last = now; console.log('mic level ' + (rms * 1000).toFixed(0) + ' peak ' + (peak * 1000).toFixed(0)); }
+      requestAnimationFrame(tick);
+    };
+    tick();
+  } catch (e) {
+    say('refused: ' + e.name + ' ' + e.message);
+  }
+};
+say(navigator.mediaDevices ? 'ready' : 'no navigator.mediaDevices');
+</script>
+</body></html>

@@ -174,7 +174,7 @@ if [ -n "$SWITCH2" ]; then
 	# newlib's malloc, the one gx is written for.
 	# And threads started without a stack size get more than libounce's
 	# 128 KB (host_nx.c, __wrap___syscall_thread_create).
-	NX_LINK="-lounce_core -Wl,--wrap=__syscall_thread_create"
+	NX_LINK="-lounce_core -Wl,--wrap=__syscall_thread_create -Wl,--wrap=svcWaitProcessWideKeyAtomic -Wl,--wrap=svcWaitSynchronization -Wl,--wrap=svcSleepThread -Wl,--wrap=_sbrk_r"
 	# The ends on purpose (abort, assert, diagAbortWithResult, exit) say who
 	# called them in the log first (host_nx.c, say_who_ends()).
 	NX_LINK="$NX_LINK -Wl,--wrap=abort -Wl,--wrap=__assert_func -Wl,--wrap=diagAbortWithResult -Wl,--wrap=exit"
@@ -231,6 +231,24 @@ with open(sys.argv[2], 'w') as f:
     f.write('const unsigned char gx_libgxproc[] = {%s};\n' % ','.join(str(b) for b in data))
     f.write('const unsigned int gx_libgxproc_len = %d;\n' % len(data))
 PY
+# WebGPU's libvulkan.so.1 (guest/vulkan.c, firefox/build-ff-vulkan.sh), the same
+# way; only the Switch 2 has the Vulkan behind it.
+if [ -n "$SWITCH2" ]; then
+	[ -e "$SRC/../firefox/libvulkan.so.1" ] || { echo "run firefox/build-ff-vulkan.sh first"; exit 1; }
+	# librt.so.1, which the image has not: Firefox ends itself when it cannot
+	# load it for a media module (EME). Empty, as glibc's own is since 2.34.
+	[ -e "$SRC/../firefox/librt.so.1" ] || { echo "run firefox/build-ff-librt.sh first"; exit 1; }
+	python3 - "$SRC/../firefox/libvulkan.so.1" "$OUT/libgxproc.c" "$SRC/../firefox/librt.so.1" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+with open(sys.argv[2], 'a') as f:
+    f.write('const unsigned char gx_libvulkan[] = {%s};\n' % ','.join(str(b) for b in data))
+    f.write('const unsigned int gx_libvulkan_len = %d;\n' % len(data))
+    data = open(sys.argv[3], 'rb').read()
+    f.write('const unsigned char gx_librt[] = {%s};\n' % ','.join(str(b) for b in data))
+    f.write('const unsigned int gx_librt_len = %d;\n' % len(data))
+PY
+fi
 
 echo "== gx"
 ARCH="$CPU -mtp=soft -fPIE"
@@ -241,7 +259,7 @@ CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH $PLATFORM -DGX_ARENA_SIZE=$ARENA 
 	-I$LIBNX/include -I$PORTLIBS/include -I$PORTLIBS/include/freetype2 -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/overlay.c "$SRC"/hostfs_nx.c "$SRC"/host_nx.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/overlay.c "$SRC"/paths.c "$SRC"/hostfs_nx.c "$SRC"/host_nx.c \
 	"$OUT"/gl_table.c "$OUT"/profile_gz.c "$OUT"/libgxproc.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do
@@ -254,12 +272,15 @@ done
 # as the browser (--browser, host_nx.c): the browser has every byte it would
 # have without it.
 mkdir -p "$OUT/launcher"
-python3 - "$SRC/nx/icon.jpg" "$OUT/launcher/icon.c" <<'PY'
+python3 - "$SRC/nx/icon.jpg" "$OUT/launcher/icon.c" "$SRC/launcher/icons/icons.bin" <<'PY'
 import sys
 data = open(sys.argv[1], 'rb').read()
 with open(sys.argv[2], 'w') as f:
     f.write('const unsigned char icon_jpg[] = {%s};\n' % ','.join(str(b) for b in data))
     f.write('const unsigned int icon_jpg_len = %d;\n' % len(data))
+    data = open(sys.argv[3], 'rb').read()
+    f.write('const unsigned char icons_bin[] = {%s};\n' % ','.join(str(b) for b in data))
+    f.write('const unsigned int icons_bin_len = %d;\n' % len(data))
 PY
 LCFLAGS="-O2 -Wall $ARCH $PLATFORM -I$LIBNX/include -I$PORTLIBS/include -I$PORTLIBS/include/freetype2"
 # For a test of the updates: UPDATE_RELEASES=http://<pc>:<port>/releases/ (a
@@ -281,8 +302,8 @@ ${CROSS}g++ -specs=$LIBNX/switch.specs -g $ARCH -Wl,-Map,"$OUT/gx.map" -Wl,--wra
 	-lavcodec -ldav1d -lswresample -lavutil \
 	$GL_LINK -lcurl -lfreetype -lharfbuzz -lfreetype -lbz2 -lpng -lturbojpeg -lz \
 	$NX_LINK -lm -o "$OUT/gx.elf"
-nacptool --create "Firefox NX" "shodowlo" "$VERSION" "$OUT/gx.nacp"
-elf2nro "$OUT/gx.elf" "$OUT/chromium-nx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
+nacptool --create "Firefox Ounce" "shodowlo" "$VERSION" "$OUT/gx.nacp"
+elf2nro "$OUT/gx.elf" "$OUT/firefox-ounce.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
 
 # What the browser is started with on the console, on top of
 # chromium-full.cmd (build-chromium.sh):
@@ -319,20 +340,20 @@ NX_FLAGS="--disable-blink-features=AutomationControlled --disable-site-isolation
 [ -z "$SWITCH2" ] || NX_FLAGS="${NX_FLAGS%--js-flags=--no-sparkplug}--js-flags=--jitless"
 
 echo "== SD card"
-# Everything is in one folder of the card, sdmc:/switch/chromium-nx: the
+# Everything is in one folder of the card, sdmc:/switch/firefox-ounce: the
 # program, Chromium's root image, and the log it writes. Started as it is, it
 # runs Chromium; with DEV=1 the folder also gets programs.txt, a menu of what
 # to run, and the test programs build-pc.sh made.
-APP=$DIST/switch/chromium-nx
+APP=$DIST/switch/firefox-ounce
 # A log left there from the console is put aside first: all of this is made anew.
 for log in "$APP"/*.log; do
 	[ ! -e "$log" ] || mv "$log" "$SRC/../$(basename "$log")"
 done
 rm -rf "$DIST"
 mkdir -p "$APP"
-# The tile opens chromium-nx.nro (chromium-nx2.nro on the Switch 2, its name
-# in the releases too: gx/launcher/update.h): the launcher, then the browser.
-cp "$OUT/chromium-nx.nro" "$APP/chromium-nx$SFX.nro"
+# The tile opens firefox-ounce.nro: the launcher, then the browser. It may be
+# renamed and the folder moved (paths.c).
+cp "$OUT/firefox-ounce.nro" "$APP/firefox-ounce.nro"
 if [ -n "${DEV:-}" ]; then
 	[ -e "$PC_SYSROOT/bin/hello" ] ||
 		{ echo "run build-pc.sh first: it makes the guest programs"; exit 1; }

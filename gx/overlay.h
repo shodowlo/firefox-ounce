@@ -19,6 +19,10 @@ enum {
 	OVERLAY_QUIT,
 	OVERLAY_LAUNCHER,      /* quit, and the launcher again */
 	OVERLAY_PICKED,       /* a file was chosen in the file picker: overlay_picked() */
+	OVERLAY_ZOOM_IN,       /* the page larger (Ctrl and the wheel) */
+	OVERLAY_ZOOM_OUT,
+	OVERLAY_ZOOM_RESET,    /* Ctrl+0 */
+	OVERLAY_SETTINGS,      /* overlay_settings() changed: the host takes them up */
 };
 
 /* The file picker, for a page that asks for a file: the SD card's folders
@@ -50,6 +54,31 @@ void overlay_set_mode(int mode);
 /* The keyboard and mouse mode's bindings, to show them: a key per input of
  * keys.h (GX_INPUTS of them). */
 void overlay_bindings(const int *keys);
+
+/* The settings of the panel's Settings page, kept in overlay.cfg by the app
+ * (read at the first call). Speeds and volumes in percent. */
+struct overlay_settings {
+	int mouse_speed;        /* a USB mouse */
+	int joycon_speed;       /* a Joy-Con slid as a mouse */
+	int stick_speed;        /* the pointer the left stick moves */
+	int scroll_speed;       /* the right stick and the Joy-Con's stick */
+	int reverse_scroll;     /* 1: the page goes the way the stick is pushed */
+	int pointer_size;       /* 0 small, 1 normal, 2 large, 3 larger */
+	int layout;             /* a USB keyboard's layout: overlay_layout_code() */
+	int microphone;         /* 0: pages are told there is none */
+	int mic_volume;
+	int volume;             /* what Firefox plays */
+};
+const struct overlay_settings *overlay_settings(void);
+/* A layout's name in xkb's terms, as the guest's key maps are named
+ * (/usr/share/gx/keymap-<code>.xkb; "us", keymap.xkb). */
+const char *overlay_layout_code(int layout);
+/* What the host shows of itself on the Settings page (memory). */
+void overlay_info(const char *line);
+/* A badge in the screen's top right corner while a page listens (the
+ * microphone), for glwin.c; NULL when there is none. */
+const uint32_t *overlay_badge(int *x, int *y, int *width, int *height, unsigned *serial);
+void overlay_badge_on(int on);
 
 /* The mouse pointer's picture (an arrow, its tip at the top left corner). */
 const uint32_t *overlay_cursor(int *width, int *height);

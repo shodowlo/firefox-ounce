@@ -360,10 +360,13 @@ static void draw_shm_popups(void)
  * anything: a picture goes into a texture of ours when it has changed. */
 static void draw_overlay(void)
 {
-	static unsigned texture, serial = ~0u, cursor_texture, cursor_serial = ~0u;
+	static unsigned texture, serial = ~0u, cursor_texture, cursor_serial = ~0u, badge_texture, badge_serial = ~0u;
 	const uint32_t *picture;
 	int x, y, width, height;
 	unsigned now;
+	/* overlay.c draws them at most 1.5 pixels to the unit (its buffers):
+	 * on a screen of more (4K: 3), made larger here. */
+	float grow = wl_scale > 1.5f ? wl_scale / 1.5f : 1;
 
 	/* Both are made for the console's 1280 x 720: larger on a larger
 	 * screen (wl_scale). The pointer's tip is where the pointer is. */
@@ -371,12 +374,17 @@ static void draw_overlay(void)
 	 * for pixel (sharp); made again when the scale changes. */
 	if (host->cursor && (picture = host->cursor(&x, &y, &width, &height)))
 		draw_picture(&cursor_texture, &cursor_serial, (unsigned)(width * 1000 + height), picture,
-			     (int)(x * wl_scale + 0.5f), (int)(y * wl_scale + 0.5f), width, height, width, height);
+			     (int)(x * wl_scale + 0.5f), (int)(y * wl_scale + 0.5f), width, height,
+			     (int)(width * grow + 0.5f), (int)(height * grow + 0.5f));
+	if (host->badge && (picture = host->badge(&x, &y, &width, &height, &now)))
+		draw_picture(&badge_texture, &badge_serial, now, picture, (int)(x * wl_scale + 0.5f),
+			     (int)(y * wl_scale + 0.5f), width, height, (int)(width * grow + 0.5f),
+			     (int)(height * grow + 0.5f));
 	/* The overlay is drawn at the screen's size already (overlay.c): its
 	 * pixels are the screen's. */
 	if (host->overlay && (picture = host->overlay(&x, &y, &width, &height, &now)))
 		draw_picture(&texture, &serial, now, picture, (int)(x * wl_scale), (int)(y * wl_scale), width, height,
-			     width, height);
+			     (int)(width * grow + 0.5f), (int)(height * grow + 0.5f));
 }
 
 static void draw_picture(unsigned *texture_slot, unsigned *serial_slot, unsigned now, const uint32_t *picture,
